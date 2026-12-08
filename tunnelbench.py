@@ -176,10 +176,18 @@ def join_details(code, name, ctrl, password):
     return spec, key, cert
 
 
+def menu_number(prompt):
+    digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return input(prompt).strip().translate(digits)
+
+
 def create_wizard():
     print("\nWhich server are you on?\n  1  Iran\n  2  Outside Iran")
-    role = input("Select [1/2]: ").strip()
-    check(role in ("1", "2"), "Select 1 or 2.")
+    while True:
+        role = menu_number("Server role [1/2]: ")
+        if role in ("1", "2"):
+            break
+        print("Enter one digit: 1 for Iran or 2 for outside Iran.")
     name = checked_name(input("Tunnel name: ").strip())
     answer = input("Tunnel port [auto]: " if role == "1" else "Tunnel port: ").strip()
     if not answer and role == "1":
@@ -431,7 +439,7 @@ def menu():
     os.umask(0o077)
     while True:
         print("\nTJ TUNNEL\n  1  Create tunnel\n  2  Import legacy TJ1 pairing code\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n  0  Exit")
-        option=input("Select: ").strip()
+        option=menu_number("Main menu: ")
         try:
             if option=="0":
                 return
