@@ -24,7 +24,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -353,10 +353,11 @@ def unit(spec, role):
     directory = ROOT/spec["name"]
     credentials = ["config.toml", "server.pem", "server.key"] if role=="iran" else ["config.toml","ca.pem"]
     binary = "frps" if role=="iran" else "frpc"
-    command = f"{BIN/binary} -c %d/config.toml"
+    credential_dir = Path("/run/credentials") / unit_name(spec["name"])
+    command = f"{BIN/binary} -c {credential_dir}/config.toml"
     if role=="iran" and spec["carrier"]=="wss":
         credentials.append("relay.py")
-        command = f'/usr/bin/python3 %d/relay.py --wss {BIN/binary} %d/config.toml {spec["port"]} {spec["inner"]}'
+        command = f'/usr/bin/python3 {credential_dir}/relay.py --wss {BIN/binary} {credential_dir}/config.toml {spec["port"]} {spec["inner"]}'
     lines = "".join(f"LoadCredential={x}:{directory/x}\n" for x in credentials)
     _, files = resources()
     return f"""[Unit]
@@ -367,7 +368,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 DynamicUser=yes
-{lines}WorkingDirectory=%d
+{lines}WorkingDirectory={credential_dir}
 ExecStart={command}
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 Restart=always
@@ -383,6 +384,13 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def verify_service(path):
+    result = subprocess.run(["systemd-analyze", "verify", str(path)],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f"{path.name} failed systemd validation:\n{result.stderr.strip() or result.stdout.strip()}")
 
 
 def instances():
@@ -456,11 +464,18 @@ def create(spec, role, token, cert=None, salt=None, display=""):
                 with target.open("x") as f:
                     owns_unit = True
                     f.write(unit(spec,role))
+                verify_service(target)
                 run("systemctl","daemon-reload")
-                run("systemctl","enable","--now",service)
+                result = subprocess.run(["systemctl","enable","--now",service])
+                if result.returncode:
+                    subprocess.run(["systemctl","status","--no-pager","--full",service])
+                    raise ValueError(f"Could not start {service}. See the status above.")
             except BaseException:
                 if owns_unit:
-                    subprocess.run(["systemctl","disable","--now",service],check=False)
+                    if subprocess.run(["systemctl","is-active","--quiet",service]).returncode == 0:
+                        subprocess.run(["systemctl","stop",service])
+                    if subprocess.run(["systemctl","is-enabled","--quiet",service]).returncode == 0:
+                        subprocess.run(["systemctl","disable",service])
                     target.unlink()
                     subprocess.run(["systemctl","daemon-reload"],check=False)
                 shutil.rmtree(dest)
@@ -545,6 +560,8 @@ def sync_runtime():
             atomic_write(path, after, mode)
             applied.append((path,before,mode))
         if changes:
+            for svc in sorted(services):
+                verify_service(UNITS/svc)
             run("systemctl","daemon-reload")
         for svc in active:
             run("systemctl","restart",svc)
