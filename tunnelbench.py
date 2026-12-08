@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """TJ Tunnel: named, supervised reverse port forwards for Ubuntu 22.04+."""
+import ast
 import asyncio
 import base64
 import contextlib
@@ -23,6 +24,7 @@ import tarfile
 import tempfile
 import urllib.request
 
+APP_VERSION = "1.2.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -176,40 +178,88 @@ def join_details(code, name, ctrl, password):
     return spec, key, cert
 
 
-def menu_number(prompt):
+def number(value):
     digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    return input(prompt).strip().translate(digits)
+    return value.strip().translate(digits)
+
+
+def page(title):
+    if sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
+        print("\033[2J\033[H", end="")
+    print(f"TJ TUNNEL  v{APP_VERSION}   /   {title}\n" + "-" * 48, flush=True)
+
+
+def pause():
+    input("\nPress Enter to continue...")
+
+
+def field(title, prompt, convert=str, hint="", hidden=False):
+    error = ""
+    while True:
+        page(title)
+        if hint:
+            print(hint + "\n")
+        if error:
+            print(error)
+        value = getpass.getpass(prompt) if hidden else input(prompt).strip()
+        try:
+            return convert(value)
+        except (ValueError, KeyError, TypeError) as exc:
+            error = "Error: " + str(exc)
+
+
+def select_role(value):
+    role = number(value)
+    check(role in ("1", "2"), "Choose 1 or 2.")
+    return role
+
+
+def selected_port(value, auto):
+    if not value and auto:
+        with socket.socket() as sock:
+            sock.bind(("", 0))
+            return sock.getsockname()[1]
+    return port(value)
+
+
+def forwards(value):
+    return rules(",".join("tcp:{0}:{0}".format(x.strip()) if x.strip().isdigit()
+                          else x.strip() for x in value.split(",")))
+
+
+def transport(value):
+    value = value.lower() or "wss"
+    check(value in PROTOCOLS, "Choose one of the listed transports.")
+    return value
+
+
+def nonempty(value):
+    check(bool(value), "Enter a tunnel password.")
+    return value
 
 
 def create_wizard():
-    print("\nWhich server are you on?\n  1  Iran\n  2  Outside Iran")
-    while True:
-        role = menu_number("Server role [1/2]: ")
-        if role in ("1", "2"):
-            break
-        print("Enter one digit: 1 for Iran or 2 for outside Iran.")
-    name = checked_name(input("Tunnel name: ").strip())
-    answer = input("Tunnel port [auto]: " if role == "1" else "Tunnel port: ").strip()
-    if not answer and role == "1":
-        with socket.socket() as sock:
-            sock.bind(("", 0))
-            ctrl = sock.getsockname()[1]
-        print("Tunnel port:", ctrl)
-    else:
-        ctrl = port(answer)
-    password = getpass.getpass("Tunnel password (hidden): ")
-    check(bool(password), "Enter a tunnel password.")
+    role = field("Create tunnel / Server role", "Select [1/2]: ", select_role,
+                 "Which server are you on?\n  [1] Iran\n  [2] Outside Iran")
+    label = "Iran" if role == "1" else "Outside Iran"
+    name = field(f"{label} / Name", "Tunnel name: ", checked_name)
+    title = f"{label} / {name}"
+    ctrl = field(title + " / Port", "Tunnel port [auto]: " if role == "1" else "Tunnel port: ",
+                 lambda value: selected_port(value, role == "1"))
+    password = field(title + " / Password", "Tunnel password (hidden): ", nonempty,
+                     hint=f"Tunnel port: {ctrl}", hidden=True)
     if role == "2":
-        code = input("Paste setup code from Iran: ").strip()
+        code = field(title + " / Pairing", "Paste setup code from Iran: ")
         spec, key, cert = join_details(code, name, ctrl, password)
+        page(title + " / Setup")
         create(spec, "outside", key, cert)
         return
-    entries = input("Forward ports (443,8080 or tcp:443:8443,both:8080:8080): ").split(",")
-    maps = rules(",".join("tcp:{0}:{0}".format(x.strip()) if x.strip().isdigit() else x.strip() for x in entries))
-    addr = host(input("Public Iran IP or hostname: ").strip())
-    print("Available transports:", ", ".join(PROTOCOLS))
-    carrier = input("Transport [wss]: ").strip().lower() or "wss"
+    maps = field(title + " / Forward ports", "Forward ports: ", forwards,
+                 "Example: 443,8080 or tcp:443:8443,both:8080:8080")
+    addr = field(title + " / Address", "Public Iran IP or hostname: ", host)
+    carrier = field(title + " / Transport", "Transport [wss]: ", transport, ", ".join(PROTOCOLS))
     salt = secrets.token_bytes(16)
+    page(title + " / Setup")
     spec = dict(name=name, host=addr, carrier=carrier, port=ctrl, rules=maps)
     create(spec, "iran", password_key(password, salt), salt=salt)
 
@@ -433,28 +483,146 @@ def choose():
     return names[i-1]
 
 
+def atomic_write(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            os.fsync(tmp.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def relay_code(source):
+    tree = ast.parse(source)
+    return ast.dump(next(n for n in tree.body if getattr(n, "name", "") == "wss_service"))
+
+
+def sync_runtime():
+    names = instances()
+    if not names:
+        return
+    install_engine()
+    changes = []
+    services = set()
+    source = Path(__file__).read_bytes()
+    for name in names:
+        folder = ROOT/checked_name(name)
+        data = json.loads((folder/"instance.json").read_text())
+        spec, role = data["spec"], data["role"]
+        check(spec["name"] == name and role in ("iran","outside"), "Invalid instance metadata.")
+        binary = BIN/("frps" if role=="iran" else "frpc")
+        run(binary, "verify", "-c", "config.toml", cwd=folder)
+        svc = unit_name(name)
+        path = UNITS/svc
+        before = path.read_bytes()
+        after = unit(spec, role).encode()
+        if before != after:
+            changes.append((path,before,after))
+            services.add(svc)
+        relay = folder/"relay.py"
+        if role=="iran" and spec["carrier"]=="wss":
+            old = relay.read_bytes()
+            if relay_code(old) != relay_code(source):
+                changes.append((relay,old,source))
+                services.add(svc)
+    active = [s for s in sorted(services) if subprocess.run(
+        ["systemctl","is-active","--quiet",s]).returncode == 0]
+    applied = []
+    try:
+        for path, before, after in changes:
+            mode = path.stat().st_mode & 0o777
+            atomic_write(path, after, mode)
+            applied.append((path,before,mode))
+        if changes:
+            run("systemctl","daemon-reload")
+        for svc in active:
+            run("systemctl","restart",svc)
+    except BaseException:
+        for path, before, mode in reversed(applied):
+            atomic_write(path, before, mode)
+        if applied:
+            subprocess.run(["systemctl","daemon-reload"])
+            for svc in active:
+                subprocess.run(["systemctl","restart",svc])
+        raise
+
+
+def release_data():
+    url = "https://api.github.com/repos/knokjadgal-glitch/tunnelbench/contents/tunnelbench.py?ref=main"
+    req = urllib.request.Request(url, headers={"Accept":"application/vnd.github+json","User-Agent":"TJ-Tunnel-Updater"})
+    with urllib.request.urlopen(req,timeout=25) as response:
+        meta = json.loads(response.read(2_000_000))
+    check(meta["type"]=="file" and meta["encoding"]=="base64", "Invalid GitHub response.")
+    data = base64.b64decode("".join(meta["content"].split()),validate=True)
+    blob = b"blob " + str(len(data)).encode() + b"\0" + data
+    check(hashlib.sha1(blob).hexdigest()==meta["sha"], "Downloaded file does not match GitHub's blob.")
+    compile(data, "tj-tunnel.py", "exec")
+    check(b"--apply-update" in data and b"APP_VERSION =" in data, "Invalid manager release.")
+    return data
+
+
+def update_manager():
+    page("Update TJ Tunnel")
+    print("Checking the public GitHub repository...", flush=True)
+    data = release_data()
+    target = Path(__file__).resolve()
+    with locked():
+        old = target.read_bytes()
+        if old == data:
+            print(f"Already up to date (v{APP_VERSION}).")
+            return
+        mode = target.stat().st_mode & 0o777
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            candidate = Path(tmp)/"tj-tunnel.py"
+            candidate.write_bytes(data)
+            # Replace atomically before migrating so a failed replacement cannot
+            # leave services upgraded with an older manager. Restore on failure.
+            atomic_write(target,data,mode)
+            try:
+                run(sys.executable,candidate,"--apply-update")
+            except BaseException:
+                atomic_write(target,old,mode)
+                raise
+    print("Update applied. Opening the updated menu.", flush=True)
+    os.execv(sys.executable,[sys.executable,str(target)])
+
+
 def menu():
     check(os.geteuid()==0,"Run this manager with sudo.")
     check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
     os.umask(0o077)
     while True:
-        print("\nTJ TUNNEL\n  1  Create tunnel\n  2  Import legacy TJ1 pairing code\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n  0  Exit")
-        option=menu_number("Main menu: ")
+        page("Main menu")
+        print("  1  Create tunnel\n  2  Import legacy TJ1 pairing code\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n  0  Exit")
+        option=number(input("Select: "))
         try:
             if option=="0":
                 return
+            if option=="10":
+                update_manager()
+                pause()
+                continue
             if option=="1":
                 create_wizard()
+                pause()
                 continue
             if option=="2":
-                spec,key,cert=unpack(getpass.getpass("Paste private pairing code (hidden): ").strip())
+                spec,key,cert=unpack(field("Import legacy code", "Paste private pairing code (hidden): ", hidden=True).strip())
+                page("Confirm legacy tunnel")
                 print("Destination:",spec["host"],spec["port"],"via",spec["carrier"])
                 print("Mappings (protocol, Iran port, local service port):",spec["rules"])
                 if input("Create this instance? [y/N]: ").lower()=="y":
                     create(spec,"outside",key,cert)
+                    pause()
                 continue
             check(option in ("3","4","5","6","7","8","9"),"Choose a menu number.")
+            page("Select tunnel")
             name=choose()
+            page(name)
             svc=unit_name(name)
             if option=="3":
                 file = ROOT/name
@@ -478,13 +646,17 @@ def menu():
                     run("systemctl",*cmd,svc)
         except (ValueError,OSError,KeyError,TypeError,subprocess.CalledProcessError) as err:
             print("Error:",err)
+        pause()
 
 
 if __name__=="__main__":
     try:
         if sys.argv[1:2]==["--wss"] and len(sys.argv)==6:
             sys.exit(asyncio.run(wss_service(sys.argv[2],sys.argv[3],port(sys.argv[4]),port(sys.argv[5]))))
-        menu()
+        if sys.argv[1:]==["--apply-update"]:
+            sync_runtime()
+        else:
+            menu()
     except (EOFError,KeyboardInterrupt):
         print()
     except (ValueError,OSError) as exc:
