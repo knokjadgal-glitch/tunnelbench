@@ -1,769 +1,439 @@
 #!/usr/bin/env python3
-"""Temporary two-host tunnel benchmark for Linux. Run --help on the Iran host."""
-import argparse
-import errno
-import ssl
+"""TJ Tunnel: named, supervised reverse port forwards for Ubuntu 22.04+."""
+import asyncio
 import base64
 import contextlib
-import re
+import fcntl
+import getpass
 import hashlib
-import hmac
-import io
 import ipaddress
 import json
-import math
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
-import select
-import shlex
 import shutil
 import socket
-import socketserver
-import statistics
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
-import time
 import urllib.request
-import zipfile
 
-REPOS = {"backhaul": "Musixal/Backhaul", "backpack": "AminMGMT/BackPack",
-         "rathole": "rathole-org/rathole"}
-MODES = {"backhaul": ["tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "udp"],
-         "backpack": ["tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "udp", "kcp", "quic"],
-         "rathole": ["tcp", "websocket", "noise", "tls"]}
-LOOP = "127.0.0.1"
-
-
-def fetch(url, limit):
-    with urllib.request.urlopen(url, timeout=25) as response:
-        data = response.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("release exceeds download limit")
-    return data
+VERSION = "0.71.1"
+DIGESTS = {
+    "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
+    "arm64": "8edf590b0c396fa42f9c147121a76af83cfc2002b08f5aef0ea1008c43482019",
+}
+ROOT = Path("/etc/tj-tunnel")
+BIN = Path("/opt/tj-tunnel") / VERSION
+UNITS = Path("/etc/systemd/system")
+PROTOCOLS = ("tcp", "websocket", "wss", "quic", "kcp")
+LOG = 'log.to = "console"\nlog.level = "info"\nlog.disablePrintColor = true\n'
 
 
-def engine(name, folder):
-    installed = shutil.which(name)
-    if installed:
-        return os.path.abspath(installed)
-    target = folder / name
-    if target.exists():
-        return str(target)
-    if name not in REPOS:
-        raise ValueError("custom executable missing from PATH: " + name)
-    cpu = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
-    release = json.loads(fetch("https://api.github.com/repos/" + REPOS[name] +
-                               "/releases/latest", 3_000_000))
-    asset_name = name + "_linux_" + cpu + ".tar.gz"
-    if name == "rathole":
-        triple = {"amd64": "x86_64", "arm64": "aarch64"}[cpu]
-        choices = ["rathole-" + triple + "-unknown-linux-" + abi + ".zip"
-                   for abi in ("musl", "gnu")]
-    else:
-        choices = [asset_name]
-    assets = {x["name"]: x for x in release["assets"]}
-    asset = next((assets[x] for x in choices if x in assets), None)
-    if not asset:
-        raise ValueError("no matching release asset: " + ", ".join(choices))
-    blob = fetch(asset["browser_download_url"], 96 << 20)
-    if asset.get("digest") and asset["digest"] != "sha256:" + hashlib.sha256(blob).hexdigest():
-        raise ValueError("release digest mismatch")
-    if asset["name"].endswith(".zip"):
-        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-            member = next(m for m in archive.infolist() if Path(m.filename).name == name)
-            with archive.open(member) as f:
-                data = f.read(128 << 20)
-    else:
-        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as archive:
-            member = next(m for m in archive if m.isfile() and Path(m.name).name == name)
-            with archive.extractfile(member) as f:
-                data = f.read(128 << 20)
-    target.write_bytes(data)
-    target.chmod(0o700)
-    return str(target)
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
 
 
-class Peer:
-    def __init__(self, folder):
-        self.folder = folder
-        self.proc = None
-        self.log = None
-        self.cache = {}
-
-    def prepare(self, name):
-        if name not in self.cache:
-            self.cache[name] = engine(name, self.folder)
-        return self.cache[name]
-
-    def start(self, name, config, args):
-        self.stop()
-        path = self.folder / "test.toml"
-        path.write_text(config)
-        self.log = open(self.folder / "engine.log", "w+")
-        cmd = [self.prepare(name)] + [str(path) if a == "{config}" else a for a in args]
-        self.proc = subprocess.Popen(cmd, cwd=self.folder, stdin=subprocess.DEVNULL,
-                                     stdout=self.log, stderr=subprocess.STDOUT,
-                                     env=dict(os.environ, SSL_CERT_FILE=str(self.folder / "root.pem"))
-                                     if (self.folder / "root.pem").exists() else None)
-
-    def trust(self, cert):
-        (self.folder / "root.pem").write_text(cert)
-
-    def stop(self):
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-            self.proc = None
-        if self.log:
-            self.log.close()
-            self.log = None
-
-    def tail(self):
-        path = self.folder / "engine.log"
-        if not path.exists():
-            return ""
-        with path.open("rb") as f:
-            f.seek(max(0, path.stat().st_size - 1000))
-            return f.read().decode(errors="replace").strip()
+def run(*cmd, **kwargs):
+    return subprocess.run(cmd, check=True, **kwargs)
 
 
-def receive(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-        if not chunk:
-            raise ConnectionError("short reply")
-        data.extend(chunk)
-    return bytes(data)
+def checked_name(name):
+    check(re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name), "Use 1-31 lowercase letters, digits or hyphens; start with a letter.")
+    return name
 
 
-def agent(reader=None, writer=None, pair=None):
-    reader = reader or sys.stdin
-    writer = writer or sys.stdout
-    key = secrets.token_bytes(32)
-
-    class TCP(socketserver.BaseRequestHandler):
-        def handle(self):
-            self.request.settimeout(3)
-            try:
-                data = receive(self.request, 32)
-                self.request.sendall(hmac.digest(key, data, "sha256"))
-            except OSError:
-                pass
-
-    class UDP(socketserver.BaseRequestHandler):
-        def handle(self):
-            data, sock = self.request
-            if len(data) == 32:
-                sock.sendto(hmac.digest(key, data, "sha256"), self.client_address)
-
-    with tempfile.TemporaryDirectory() as tmp, socketserver.ThreadingTCPServer((LOOP, 0), TCP) as tcp, socketserver.UDPServer((LOOP, 0), UDP) as udp:
-        peer = Peer(Path(tmp))
-        for srv in (tcp, udp):
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(json.dumps([key.hex(), tcp.server_address[1], udp.server_address[1]]), file=writer, flush=True)
-        try:
-            for line in reader:
-                try:
-                    op, args = json.loads(line)
-                    if pair:
-                        validate_action(op, args, *pair, {"tcp": tcp.server_address[1], "udp": udp.server_address[1]})
-                    method = {"prepare": peer.prepare, "start": peer.start, "stop": peer.stop, "tail": peer.tail, "trust": peer.trust}[op]
-                    result = {"ok": method(*args)}
-                except Exception as exc:
-                    result = {"error": str(exc) or type(exc).__name__}
-                print(json.dumps(result), file=writer, flush=True)
-        finally:
-            peer.stop()
+def port(n):
+    n = int(n)
+    check(1 <= n <= 65535, "Port outside 1-65535.")
+    return n
 
 
-def reply(proc, timeout):
-    if not isinstance(proc, Session) and not select.select([proc.stdout], [], [], timeout)[0]:
-        raise RuntimeError("SSH agent response timed out")
-    line = proc.stdout.readline()
-    if not line:
-        raise RuntimeError("SSH session closed")
-    return json.loads(line)
-
-
-def probe(port, key, proto, timeout):
-    data = secrets.token_bytes(32)
-    started = time.monotonic()
-    typ = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
-    with socket.socket(type=typ) as sock:
-        sock.settimeout(timeout)
-        sock.connect((LOOP, port))
-        sock.sendall(data)
-        answer = receive(sock, 32) if proto == "tcp" else sock.recv(256)
-    if not hmac.compare_digest(answer, hmac.digest(key, data, "sha256")):
-        raise OSError("wrong endpoint")
-    return round(1000 * (time.monotonic() - started), 2)
-
-
-def builtins():
-    for name, modes in MODES.items():
-        for mode in modes:
-            payloads = ["tcp", "udp"] if name in ("backpack", "rathole") else ["tcp"]
-            if name == "backhaul" and mode == "tcp":
-                payloads = ["tcp", "udp"]
-            if name == "backhaul" and mode == "udp":
-                payloads = ["udp"]
-            for payload in payloads:
-                args = ["-c", "{config}"]
-                base = 'transport = "' + mode + '"\ntoken = "{token}"\n'
-                server = '[server]\nbind_addr = "0.0.0.0:{port}"\n' + base
-                server += 'ports = ["127.0.0.1:{entry}=127.0.0.1:{echo}"]\n'
-                client = '[client]\nremote_addr = "{iran}:{port}"\n' + base
-                if name != "rathole" and mode.startswith("wss"):
-                    server += 'tls_cert = "cert.pem"\ntls_key = "private.pem"\n'
-                if name != "rathole" and payload == "udp":
-                    server += "accept_udp = true\n"
-                if name == "rathole":
-                    args = ["{config}"]
-                    def config(side, addr, service):
-                        s = '[' + side + ']\n' + addr + '\ndefault_token = "{token}"\n'
-                        s += '[' + side + '.transport]\ntype = "' + mode + '"\n'
-                        if mode == "websocket":
-                            s += '[' + side + '.transport.websocket]\ntls = false\n'
-                        if mode == "noise":
-                            field = 'local_private_key = "{private_key}"' if side == "server" else 'remote_public_key = "{public_key}"'
-                            s += '[' + side + '.transport.noise]\n' + field + '\n'
-                        if mode == "tls":
-                            tls = 'pkcs12 = "identity.pfx"\npkcs12_password = "{token}"' if side == "server" else 'trusted_root = "root.pem"\nhostname = "bench.test"'
-                            s += '[' + side + '.transport.tls]\n' + tls + '\n'
-                        return s + '[' + side + '.services.bench]\ntype = "' + payload + '"\n' + service
-                    server = config("server", 'bind_addr = "0.0.0.0:{port}"', 'bind_addr = "127.0.0.1:{entry}"')
-                    client = config("client", 'remote_addr = "{iran}:{port}"', 'local_addr = "127.0.0.1:{echo}"')
-                yield dict(name=name+"/"+mode+"/"+payload, engine=name, payload=payload,
-                           server=server, client=client, args=args)
-
-
-def identity(folder):
-    cert = str(Path(folder) / "session.pem")
-    key = str(Path(folder) / "session.key")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                    "-days", "1", "-subj", "/CN=tunnelbench", "-keyout", key,
-                    "-out", cert], check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(cert).read_text())).hexdigest()
-    return context, fingerprint
-
-
-def pinned(sock, fingerprint):
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    tls = ctx.wrap_socket(sock, server_hostname="tunnelbench")
-    if not hmac.compare_digest(hashlib.sha256(tls.getpeercert(True)).hexdigest(), fingerprint):
-        tls.close()
-        raise ValueError("The pairing code does not match this server.")
-    return tls
-
-
-def listener(port):
-    sock = socket.socket()
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+def host(value):
     try:
-        sock.bind(("", port))
-        sock.listen(12)
-    except BaseException:
-        sock.close()
-        raise
-    return sock
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        check(len(value) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x) for x in value.split(".")), "Invalid IP or DNS hostname.")
+        return value
+
+
+def rules(text):
+    result = []
+    used = set()
+    for item in text.split(","):
+        proto, public, local = item.strip().split(":")
+        check(proto in ("tcp", "udp", "both"), "Use tcp:PUBLIC:LOCAL, udp:PUBLIC:LOCAL or both:PUBLIC:LOCAL.")
+        for kind in (("tcp", "udp") if proto == "both" else (proto,)):
+            key = (kind, port(public))
+            check(key not in used, "Duplicate public port/protocol.")
+            used.add(key)
+            result.append([kind, port(public), port(local)])
+    return result
+
+
+def connection(spec):
+    name = checked_name(spec["name"])
+    carrier = spec["carrier"]
+    check(carrier in PROTOCOLS, "Unknown transport.")
+    control = port(spec["port"])
+    parsed = rules(",".join(f"{p}:{r}:{l}" for p,r,l in spec["rules"]))
+    check(all(r != control for _, r, _ in parsed), "Choose a control port separate from all forwarded ports.")
+    return dict(name=name, host=host(spec["host"]), carrier=carrier, port=control, rules=parsed)
+
+
+def resources():
+    cpu = len(os.sched_getaffinity(0))
+    ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    try:
+        ram = min(ram, int(Path("/sys/fs/cgroup/memory.max").read_text()))
+    except (OSError, ValueError):
+        pass
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        cpu = min(cpu, max(1, (int(quota)+int(period)-1)//int(period)))
+    except (OSError, ValueError):
+        pass
+    pool = max(1, min(16, 2*cpu, ram//(256<<20)))
+    return pool, 65536 if ram < 2<<30 else 262144
+
+
+def config(spec, role, token):
+    pool, _ = resources()
+    common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
+    c = spec["carrier"]
+    if role == "iran":
+        ports = sorted({r for _,r,_ in spec["rules"]})
+        common += f'bindAddr = "0.0.0.0"\nbindPort = {spec["port"]}\n'
+        if c in ("quic", "kcp"):
+            common += f'{c}BindPort = {spec["port"]}\n'
+        force_tls = "true"
+        if c=="wss":
+            common = common.replace('bindAddr = "0.0.0.0"', 'bindAddr = "127.0.0.1"').replace(f'bindPort = {spec["port"]}', f'bindPort = {spec["inner"]}')
+            common += 'proxyBindAddr = "0.0.0.0"\n'
+            force_tls = "false"  # Outer TLS terminates before the loopback WebSocket listener.
+        return common + (f'transport.tls.force = {force_tls}\ntransport.tls.certFile = "server.pem"\n'
+                         'transport.tls.keyFile = "server.key"\ntransport.maxPoolCount = 16\nallowPorts = [' +
+                         ", ".join("{ single = %d }" % n for n in ports) + "]\n")
+    common += f'serverAddr = {json.dumps(spec["host"])}\nserverPort = {spec["port"]}\nloginFailExit = false\ntransport.protocol = "{c}"\ntransport.poolCount = {pool}\n'
+    common += 'transport.tls.enable = true\ntransport.tls.trustedCaFile = "ca.pem"\ntransport.tls.serverName = "tj-tunnel.local"\n'
+    for kind, remote, local in spec["rules"]:
+        common += f'\n[[proxies]]\nname = "{spec["name"]}-{kind}-{remote}"\ntype = "{kind}"\nlocalIP = "127.0.0.1"\nlocalPort = {local}\nremotePort = {remote}\n'
+    return common
+
+
+def certificate(directory):
+    run("openssl","req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256",
+        "-nodes","-sha256","-days","730","-subj","/CN=tj-tunnel.local",
+        "-addext","subjectAltName=DNS:tj-tunnel.local","-addext","basicConstraints=critical,CA:TRUE",
+        "-keyout","server.key","-out","server.pem",cwd=directory,stderr=subprocess.DEVNULL)
+    return (directory/"server.pem").read_text()
+
+
+def pairing(spec, token, cert):
+    raw = json.dumps(dict(spec=spec,token=token,cert=cert),separators=(",",":")).encode()
+    return "TJ1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def unpack(code):
+    check(code.startswith("TJ1.") and len(code)<65536,"Invalid TJ pairing code.")
+    payload = code[4:]
+    data = json.loads(base64.b64decode(payload+"="*(-len(payload)%4), altchars=b"-_",validate=True))
+    spec = connection(data["spec"])
+    check(re.fullmatch("[0-9a-f]{64}",data["token"]),"Invalid token.")
+    ssl.PEM_cert_to_DER_cert(data["cert"])
+    return spec, data["token"], data["cert"]
+
+
+def install_engine():
+    if all((BIN/x).is_file() for x in ("frpc","frps")):
+        return
+    arch = {"x86_64":"amd64","aarch64":"arm64"}.get(platform.machine())
+    check(arch in DIGESTS,"Supported architectures: amd64, arm64.")
+    name = f"frp_{VERSION}_linux_{arch}"
+    url = f"https://github.com/fatedier/frp/releases/download/v{VERSION}/{name}.tar.gz"
+    BIN.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BIN.parent) as tmp:
+        tmp = Path(tmp)
+        local = os.environ.get("TJ_FRP_ARCHIVE")
+        source = open(local,"rb") if local else urllib.request.urlopen(url,timeout=60)
+        digest = hashlib.sha256()
+        with source, (tmp/"release.tgz").open("wb") as target:
+            while True:
+                block = source.read(1024*1024)
+                if not block:
+                    break
+                digest.update(block)
+                target.write(block)
+        check(digest.hexdigest()==DIGESTS[arch],"Engine release checksum mismatch.")
+        staged = tmp/"bin"
+        staged.mkdir(mode=0o755)
+        with tarfile.open(tmp/"release.tgz") as archive:
+            for exe in ("frps","frpc"):
+                member = archive.getmember(name+"/"+exe)
+                check(member.isfile(),"Unexpected archive entry.")
+                with archive.extractfile(member) as src, (staged/exe).open("wb") as dst:
+                    shutil.copyfileobj(src,dst)
+                (staged/exe).chmod(0o755)
+        staged.chmod(0o755)
+        staged.rename(BIN)
+    # The service runs under a dynamic user.
+    BIN.parent.chmod(0o755)
+
+
+async def wss_service(engine, config_path, public, inner):
+    """Terminate outer TLS before FRP's WebSocket dispatcher."""
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain("server.pem","server.key")
+
+    async def pump(reader, writer):
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                return
+            writer.write(data)
+            await writer.drain()
+
+    async def accept(client, outbound):
+        backend = None
+        tasks = []
+        try:
+            upstream, backend = await asyncio.open_connection("127.0.0.1",inner)
+            tasks = [asyncio.create_task(pump(client,backend)),asyncio.create_task(pump(upstream,outbound))]
+            await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        except OSError:
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            if backend:
+                backend.close()
+            outbound.close()
+
+    server = await asyncio.start_server(accept,"0.0.0.0",public,ssl=tls,ssl_handshake_timeout=8)
+    async with server:
+        child = await asyncio.create_subprocess_exec(engine,"-c",config_path)
+        try:
+            return await child.wait()
+        finally:
+            if child.returncode is None:
+                child.terminate()
+                await child.wait()
+
+
+def unit_name(name):
+    return "tj-tunnel-"+checked_name(name)+".service"
+
+
+def unit(spec, role):
+    directory = ROOT/spec["name"]
+    credentials = ["config.toml", "server.pem", "server.key"] if role=="iran" else ["config.toml","ca.pem"]
+    binary = "frps" if role=="iran" else "frpc"
+    command = f"{BIN/binary} -c %d/config.toml"
+    if role=="iran" and spec["carrier"]=="wss":
+        credentials.append("relay.py")
+        command = f'/usr/bin/python3 %d/relay.py --wss {BIN/binary} %d/config.toml {spec["port"]} {spec["inner"]}'
+    lines = "".join(f"LoadCredential={x}:{directory/x}\n" for x in credentials)
+    _, files = resources()
+    return f"""[Unit]
+Description=TJ Tunnel {spec['name']} ({role}, {spec['carrier']})
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Type=simple
+DynamicUser=yes
+{lines}WorkingDirectory=%d
+ExecStart={command}
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+Restart=always
+RestartSec=4
+LimitNOFILE={files}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def instances():
+    return sorted(p.parent.name for p in ROOT.glob("*/instance.json"))
+
+
+def listeners(spec):
+    result = {(k,r) for k,r,_ in spec["rules"]}
+    result.add(("tcp",spec["port"]))
+    if spec["carrier"] in ("kcp","quic"):
+        result.add(("udp",spec["port"]))
+    if "inner" in spec:
+        result.add(("tcp",spec["inner"]))
+    return result
+
+
+def check_ports(spec):
+    wanted = listeners(spec)
+    for n in instances():
+        meta = json.loads((ROOT/n/"instance.json").read_text())
+        if meta["role"]=="iran":
+            check(not wanted.intersection(listeners(meta["spec"])),"Port conflict with TJ tunnel "+n)
+    for kind,n in wanted:
+        with socket.socket(type=socket.SOCK_STREAM if kind=="tcp" else socket.SOCK_DGRAM) as s:
+            try:
+                s.bind(("",n))
+            except OSError as err:
+                raise ValueError(f"{n}/{kind} unavailable: {err}") from err
 
 
 @contextlib.contextmanager
-def random_ports(control=False):
-    for _ in range(100):
-        with contextlib.ExitStack() as stack:
-            port = 20000 + secrets.randbelow(45000)
-            try:
-                tcp = stack.enter_context(listener(port))
-                udp = stack.enter_context(socket.socket(type=socket.SOCK_DGRAM))
-                udp.bind(("", port))
-                coordination = stack.enter_context(listener(port+1)) if control else None
-            except OSError as exc:
-                if exc.errno == errno.EADDRINUSE:
-                    continue
-                raise
-            yield port, tcp, udp, coordination
-            return
-    raise OSError("Could not find a free test port.")
+def locked():
+    ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (ROOT/".lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        yield
 
 
-def show_pairing(mode, port, fingerprint, secret):
-    print(f"Test port: {port} TCP/UDP", flush=True)
-    if mode == "1":
-        print(f"Control port: {port+1} TCP", flush=True)
-    print("Pairing code for the server outside Iran:", f"{mode}.{port}.{fingerprint}.{secret.hex()}", flush=True)
-
-
-def parse_code(code, mode):
-    parts = code.strip().split(".")
-    if len(parts) != 4 or parts[0] != mode:
-        raise ValueError("The pairing code is incomplete or belongs to a different test.")
-    _, port, fingerprint, secret = parts
-    if not (re.fullmatch("[0-9]{1,5}", port) and 1 <= int(port) <= 65534
-            and re.fullmatch("[0-9a-f]{64}", fingerprint) and re.fullmatch("[0-9a-f]{32}", secret)):
-        raise ValueError("Invalid pairing code.")
-    return int(port), fingerprint, bytes.fromhex(secret)
-
-
-class Session:
-    def __init__(self, sock):
-        self.sock = sock
-        self.stdin = sock.makefile("w")
-        self.stdout = sock.makefile("r")
-
-    def __enter__(self):
-        return self
-
-    def close(self):
-        self.stdin.close()
-        self.stdout.close()
-        self.sock.close()
-
-    def __exit__(self, *exc):
-        self.close()
-
-
-def validate_action(op, args, host, port, echo_ports):
-    if op in ("tail", "stop") and not args:
-        return
-    if op == "prepare" and len(args) == 1 and args[0] in REPOS:
-        return
-    if op == "trust" and len(args) == 1 and len(args[0]) < 8192:
-        ssl.PEM_cert_to_DER_cert(args[0])
-        return
-    if op == "start" and len(args) == 3:
-        exe, cfg, argv = args
-        for p in builtins():
-            if exe != p["engine"] or argv != p["args"]:
-                continue
-            # Only the compiled-in client configuration may run on a paired peer.
-            template = p["client"].format(iran=host, port=port, echo=echo_ports[p["payload"]],
-                                          token="TOKENPLACEHOLDER", public_key="KEYPLACEHOLDER")
-            pattern = re.escape(template).replace("TOKENPLACEHOLDER", "[a-f0-9]{48}")
-            pattern = pattern.replace("KEYPLACEHOLDER", "[A-Za-z0-9+/]{43}=")
-            if re.fullmatch(pattern, cfg):
-                return
-    raise ValueError("unsupported paired test request")
-
-
-def run_paired(mode, role, host):
-    if role == "2":
-        port, fingerprint, secret = parse_code(input("Enter the pairing code from the Iran server: "), mode)
-        if mode == "2":
-            direct_client(host, port, fingerprint, secret)
-            return
-        with socket.create_connection((host, port+1), 12) as raw, pinned(raw, fingerprint) as sock:
-            sock.settimeout(360)
-            sock.sendall(secret)
-            print("Connected to the Iran server. Results will appear there.", flush=True)
-            with Session(sock) as session:
-                agent(session.stdout, session.stdin, (host, port))
-        return
-    if mode == "2":
-        direct_server()
-        return
-    with tempfile.TemporaryDirectory() as tmp, random_ports(control=True) as ports:
-        port, tcp, udp, listen = ports
-        ctx, fingerprint = identity(tmp)
-        secret = secrets.token_bytes(16)
-        show_pairing("1", port, fingerprint, secret)
-        while True:
-            raw, _ = listen.accept()
-            try:
-                raw.settimeout(8)
-                sock = ctx.wrap_socket(raw, server_side=True)
-                try:
-                    if not hmac.compare_digest(receive(sock, len(secret)), secret):
-                        raise ValueError("invalid code")
-                except BaseException:
-                    sock.close()
-                    raise
-                break
-            except (ValueError, OSError):
-                raw.close()
-        tcp.close()
-        udp.close()
-        sock.settimeout(180)
-        main(["--iran", host, "--port", str(port)], Session(sock))
-
-
-def headers(sock):
-    data = bytearray()
-    while len(data) < 4096:
-        data.extend(receive(sock, 1))
-        if data.endswith(b"\r\n\r\n"):
-            lines = data.decode("ascii").split("\r\n")
-            fields = {}
-            for line in lines[1:]:
-                if line:
-                    k, v = line.split(":", 1)
-                    fields[k.lower()] = v.strip()
-            return lines[0], fields
-    raise ValueError("oversized upgrade request")
-
-
-def ws_accept(key):
-    return base64.b64encode(hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-
-
-def masking(data, mask):
-    return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-
-
-def signed(key, label, challenge):
-    return hmac.digest(key, label + challenge, "sha256")
-
-
-def response(key, packet):
-    challenge, proof = packet[:32], packet[32:]
-    if len(packet) != 64 or not hmac.compare_digest(signed(key, b"probe", challenge), proof):
-        raise ValueError("invalid challenge")
-    return signed(key, b"reply", challenge)
-
-
-def direct_stream(raw, ctx, secret):
-    with raw:
-        raw.settimeout(3)
-        secure = raw.recv(1, socket.MSG_PEEK) == b"\x16"
-        with (ctx.wrap_socket(raw, server_side=True) if secure else contextlib.nullcontext(raw)) as sock:
-            first = receive(sock, 1)
-            if first == b"B":
-                sock.sendall(response(secret, receive(sock, 64)))
-                return
-            if first != b"G":
-                return
-            line, fields = headers(sock)
-            if "G"+line != "GET /bench HTTP/1.1" or fields.get("upgrade", "").lower() != "websocket":
-                return
-            accept = ws_accept(fields["sec-websocket-key"])
-            sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n").encode())
-            if receive(sock, 2) != b"\x82\xc0":
-                return
-            mask = receive(sock, 4)
-            sock.sendall(b"\x82\x20"+response(secret, masking(receive(sock, 64), mask)))
-
-
-def direct_server():
-    secret = secrets.token_bytes(16)
-    with tempfile.TemporaryDirectory() as tmp, random_ports() as ports:
-        port, tcp, udp, _ = ports
-        ctx, fingerprint = identity(tmp)
-        show_pairing("2", port, fingerprint, secret)
-        print("Press Ctrl+C to stop.", flush=True)
-        while True:
-            for ready in select.select([tcp, udp], [], [])[0]:
-                try:
-                    if ready is tcp:
-                        sock, _ = tcp.accept()
-                        direct_stream(sock, ctx, secret)
-                    else:
-                        data, addr = udp.recvfrom(1024)
-                        udp.sendto(response(secret, data), addr)
-                except (OSError, ValueError, KeyError):
-                    continue
-
-
-def direct_probe(mode, host, port, fingerprint, secret):
-    challenge = secrets.token_bytes(32)
-    packet = challenge + signed(secret, b"probe", challenge)
-    start = time.monotonic()
-    typ = socket.SOCK_DGRAM if mode == "UDP" else socket.SOCK_STREAM
-    with socket.socket(type=typ) as raw:
-        raw.settimeout(3)
-        raw.connect((host, port))
-        with (pinned(raw, fingerprint) if mode in ("TLS", "WSS") else contextlib.nullcontext(raw)) as sock:
-            if mode in ("WS", "WSS"):
-                key = base64.b64encode(secrets.token_bytes(16)).decode()
-                sock.sendall((f"GET /bench HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode())
-                status, fields = headers(sock)
-                if status.split()[:2] != ["HTTP/1.1","101"] or fields.get("sec-websocket-accept") != ws_accept(key):
-                    raise ValueError("WebSocket upgrade failed")
-                mask = secrets.token_bytes(4)
-                sock.sendall(b"\x82\xc0"+mask+masking(packet, mask))
-                if receive(sock, 2) != b"\x82\x20":
-                    raise ValueError("invalid frame")
+def create(spec, role, token, cert=None):
+    spec = connection(spec)
+    dest = ROOT/spec["name"]
+    service = unit_name(spec["name"])
+    target = UNITS/service
+    with locked():
+        check(not dest.exists() and not target.exists(),"That instance name already exists.")
+        if role=="iran":
+            if spec["carrier"]=="wss":
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1",0))
+                    spec["inner"]=sock.getsockname()[1]
+                check(spec["inner"] not in [spec["port"],*[r for _,r,_ in spec["rules"]]],"Retry to allocate a different internal port.")
+            check_ports(spec)
+        install_engine()
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            stage = Path(temp)/"instance"
+            stage.mkdir(mode=0o700)
+            if role=="iran":
+                if spec["carrier"]=="wss":
+                    shutil.copyfile(__file__,stage/"relay.py")
+                cert = certificate(stage)
+                (stage/"pairing").write_text(pairing(spec,token,cert))
             else:
-                sock.sendall(packet if mode == "UDP" else b"B"+packet)
-            answer = sock.recv(256) if mode == "UDP" else receive(sock, 32)
-            if not hmac.compare_digest(answer, signed(secret, b"reply", challenge)):
-                raise ValueError("invalid response")
-    return round(1000*(time.monotonic()-start), 2)
-
-
-def interactive():
-    return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
-
-
-def ink(text, color):
-    if interactive() and "NO_COLOR" not in os.environ:
-        return f"\033[{color}m{text}\033[0m"
-    return text
-
-
-def heading(title):
-    width = min(shutil.get_terminal_size().columns, 64)
-    print("\n" + ink("TUNNELBENCH", "1;96") + "  /  " + ink(title, "1"))
-    print(ink("-" * width, "36"))
-
-
-class ResultsTable:
-    def __init__(self, title, total):
-        self.total = total
-        self.index = 0
-        self.compact = shutil.get_terminal_size().columns < 70
-        heading(title)
-        if not self.compact:
-            print(ink(f"{'TEST':<25} {'STATUS':<10} {'REPLIES':>8} {'MEDIAN':>10}  SAMPLES", "2"))
-
-    def start(self, name):
-        self.index += 1
-        self.name = name
-        if interactive():
-            self.live(f"[{self.index}/{self.total}] {name}  Starting...")
-        else:
-            print(f"[{self.index}/{self.total}] {name}", flush=True)
-
-    def live(self, line):
-        width = max(1, shutil.get_terminal_size().columns - 1)
-        print("\r\033[2K" + ink(line[:width], "96"), end="", flush=True)
-
-    def draw(self, values, total, done=False, error=False):
-        if not done and not interactive():
-            return
-        valid = [v for v in values if v is not None]
-        median = f"{statistics.median(valid):.1f} ms" if valid else "--"
-        trail = "".join("." if v is not None else "x" for v in values[-12:])
-        status = "TESTING"
-        if done:
-            status = "SETUP ERR" if error else "PASS" if len(valid) == total else "PARTIAL" if valid else "FAILED"
-        replies = "--" if error else f"{len(valid)}/{len(values)}"
-        if self.compact:
-            line = f"{self.name}  {status}  {replies}  {median}"
-        else:
-            line = f"{self.name:<25} {status:<10} {replies:>8} {median:>10}  {trail}"
-        if done:
-            color = {"PASS":"92", "PARTIAL":"93", "FAILED":"91", "SETUP ERR":"91"}[status]
-            print(("\r\033[2K" if interactive() else "") + line.replace(status, ink(status, color), 1), flush=True)
-        else:
-            self.live(line)
-
-
-def direct_client(host, port, fingerprint, secret):
-    results = {}
-    modes = ("TCP", "UDP", "TLS", "WS", "WSS")
-    table = ResultsTable("Transport test", len(modes))
-    for mode in modes:
-        table.start(mode)
-        values = []
-        last_error = None
-        for _ in range(12):
+                (stage/"ca.pem").write_text(cert)
+            (stage/"config.toml").write_text(config(spec,role,token))
+            (stage/"instance.json").write_text(json.dumps(dict(role=role,spec=spec)))
+            binary = BIN/("frps" if role=="iran" else "frpc")
+            run(binary,"verify","-c","config.toml",cwd=stage)
+            stage.rename(dest)
+            owns_unit = False
             try:
-                values.append(direct_probe(mode, host, port, fingerprint, secret))
-            except (OSError, ValueError) as exc:
-                values.append(None)
-                last_error = str(exc)
-            table.draw(values, 12)
-            time.sleep(.15)
-        valid = sorted(x for x in values if x is not None)
-        median = statistics.median(valid) if valid else None
-        results[mode] = dict(samples_ms=values, median_ms=median, success=len(valid), total=len(values), last_error=last_error)
-        table.draw(values, 12, done=True)
-    measured = [m for m in modes if results[m]["success"]]
-    if measured:
-        best = min(measured, key=lambda m: (-results[m]["success"], results[m]["median_ms"]))
-        print("\nBest in this run:", ink(best, "1;92"))
-    path = Path("transportbench-"+secrets.token_hex(4)+".json")
-    path.write_text(json.dumps(dict(iran=host, port=port, results=results), indent=2))
-    print("Report:", path.resolve())
+                with target.open("x") as f:
+                    owns_unit = True
+                    f.write(unit(spec,role))
+                run("systemctl","daemon-reload")
+                run("systemctl","enable","--now",service)
+            except BaseException:
+                if owns_unit:
+                    subprocess.run(["systemctl","disable","--now",service],check=False)
+                    target.unlink()
+                    subprocess.run(["systemctl","daemon-reload"],check=False)
+                shutil.rmtree(dest)
+                raise
+    print("Created",service)
+    if role=="iran":
+        print("Allow inbound traffic to the following ports:")
+        print(" ".join(f"{n}/{p}" for p,n in sorted(listeners(connection(spec)))))
+        print("Private pairing code for the outside server:\n"+(dest/"pairing").read_text())
+    else:
+        print("Use Logs to confirm successful login and each proxy registration.")
 
 
-def choice(prompt):
-    while True:
-        answer = input(prompt).strip().translate(str.maketrans("\u06f1\u06f2", "12"))
-        if answer in ("1", "2"):
-            return answer
-        print("Enter 1 or 2.")
+def choose():
+    names = instances()
+    check(names,"No TJ tunnels on this server yet.")
+    for i,name in enumerate(names,1):
+        m=json.loads((ROOT/name/"instance.json").read_text())
+        state=subprocess.run(["systemctl","is-active",unit_name(name)],capture_output=True,text=True).stdout.strip()
+        print(f"  {i}. {name:<24} {m['role']:<8} {m['spec']['carrier']:<12} {state}")
+    i=int(input("Instance number: "))
+    check(1<=i<=len(names),"Unknown instance.")
+    return names[i-1]
 
 
 def menu():
+    check(os.geteuid()==0,"Run this manager with sudo.")
+    check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
     os.umask(0o077)
-    heading("Test menu")
-    print(ink("  [1]  Tunnel test", "1;96") + "\n       Compare tunnel engines and transports.\n")
-    print(ink("  [2]  Transport test", "1;96") + "\n       Probe TCP, UDP, TLS, WS and WSS directly.\n")
-    mode = choice("Select [1-2]: ")
-    heading("Server role")
-    role = choice("1) Iran server\n2) Server outside Iran\nSelect the role of this server: ")
-    host = str(ipaddress.IPv4Address(input("Public IPv4 address of the Iran server: ").strip()))
-    run_paired(mode, role, host)
-
-
-def main(argv=None, session=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog="--profiles accepts a JSON array in --templates format. Entries run sequentially. Custom engine names must be executable on both hosts. Template variables: {iran}, {port}, {entry}, {echo}, {token}; use {{ and }} for literal braces.")
-    parser.add_argument("--iran", help="Iran public IPv4")
-    parser.add_argument("--ssh", help="foreign user@host or SSH config alias")
-    parser.add_argument("--port", type=int, help="test port (default: random free port)")
-    parser.add_argument("--ssh-port", type=int, default=22)
-    parser.add_argument("--samples", type=int, default=12)
-    parser.add_argument("--profiles", help="additional trusted JSON profiles")
-    parser.add_argument("--only", help="profile name prefix")
-    parser.add_argument("--templates", action="store_true")
-    args = parser.parse_args(argv)
-    profiles = list(builtins())
-    if args.templates:
-        print(json.dumps(profiles, indent=2))
-        return
-    if args.profiles:
-        profiles.extend(json.loads(Path(args.profiles).read_text()))
-    profiles = [p for p in profiles if p['name'].startswith(args.only or '')]
-    if not profiles or not args.iran or (not session and (not args.ssh or args.ssh.startswith("-"))):
-        parser.error("supply --iran and --ssh and select at least one profile")
-    ipaddress.IPv4Address(args.iran)
-    if args.port is None:
-        with random_ports() as ports:
-            args.port = ports[0]
-        print("Test port:", args.port, flush=True)
-    if not 1 <= args.samples <= 1000 or not 1 <= args.port <= 65535:
-        parser.error("invalid --samples or --port")
-    source = Path(__file__).read_text()
-    remote = "python3 -u -c " + shlex.quote(source) + " --agent"
-    cmd = ["ssh", "-T", "-p", str(args.ssh_port), "-o", "ConnectTimeout=12",
-           "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", args.ssh, remote]
-    rows = []
-    os.umask(0o077)
-    with tempfile.TemporaryDirectory() as tmp, (session or subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)) as proc:
-        peer = Peer(Path(tmp))
-
-        def rpc(op, *params):
-            proc.stdin.write(json.dumps([op, params]) + "\n")
-            proc.stdin.flush()
-            msg = reply(proc, 150)
-            if "error" in msg:
-                raise ValueError(msg["error"])
-            return msg["ok"]
-
+    while True:
+        print("\nTJ TUNNEL\n  1  Create Iran endpoint\n  2  Join from outside Iran\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n  0  Exit")
+        option=input("Select: ").strip()
         try:
-            key_hex, tcp, udp = reply(proc, 120)
-            key = bytes.fromhex(key_hex)
-            unavailable = {}
-            table = ResultsTable("Tunnel test", len(profiles))
-            for profile in profiles:
-                name, exe, proto = (profile[k] for k in ("name", "engine", "payload"))
-                if proto not in ("tcp", "udp"):
-                    raise ValueError("unknown probe protocol " + proto)
-                table.start(name)
-                row = {"profile": name, "payload": proto, "status": "setup_error", "samples_ms": []}
-                rows.append(row)
-                ctx = {}
-                token = secrets.token_hex(24)
-                try:
-                    if exe in unavailable:
-                        raise ValueError(unavailable[exe])
-                    try:
-                        peer.prepare(exe)
-                        rpc("prepare", exe)
-                    except (ValueError, OSError, KeyError, StopIteration) as exc:
-                        unavailable[exe] = str(exc) or type(exc).__name__
-                        raise ValueError(unavailable[exe])
-                    typ = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
-                    with socket.socket(type=typ) as sock:
-                        sock.bind((LOOP, 0))
-                        entry = sock.getsockname()[1]
-                    ctx = dict(iran=args.iran, port=args.port, entry=entry,
-                               echo=tcp if proto == "tcp" else udp, token=token)
-                    mode = name.split("/")[1] if "/" in name else ""
-                    if mode == "tls" or mode.startswith("wss"):
-                        def openssl(*parts):
-                            result = subprocess.run(["openssl", *parts], cwd=tmp, capture_output=True, timeout=15)
-                            if result.returncode:
-                                raise ValueError(result.stderr.decode(errors="replace")[-500:])
-                        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                                "-subj", "/CN=bench.test", "-addext", "subjectAltName=DNS:bench.test,IP:" + args.iran,
-                                "-keyout", "private.pem", "-out", "cert.pem")
-                        rpc("trust", (Path(tmp) / "cert.pem").read_text())
-                        if mode == "tls":
-                            openssl("pkcs12", "-export", "-inkey", "private.pem", "-in", "cert.pem",
-                                    "-out", "identity.pfx", "-passout", "pass:" + token)
-                    if mode == "noise" and exe == "rathole":
-                        pair = subprocess.run([peer.prepare(exe), "--genkey"], capture_output=True, text=True, timeout=10)
-                        keys = re.search(r"Private Key:\s*(\S+)\s*Public Key:\s*(\S+)", pair.stdout, re.I)
-                        if not keys:
-                            raise ValueError("rathole could not generate Noise credentials")
-                        ctx.update(private_key=keys[1], public_key=keys[2])
-                    peer.start(exe, profile["server"].format(**ctx), profile["args"])
-                    rpc("start", exe, profile["client"].format(**ctx), profile["args"])
-                    deadline = time.monotonic() + 18
-                    while True:
-                        try:
-                            probe(entry, key, proto, 1)
-                            break
-                        except OSError as exc:
-                            if peer.proc.poll() is not None or time.monotonic() >= deadline:
-                                raise ValueError("startup: " + str(exc) + " | Iran: " + peer.tail() + " | abroad: " + rpc("tail"))
-                            time.sleep(.4)
-                    for i in range(args.samples):
-                        try:
-                            row["samples_ms"].append(probe(entry, key, proto, 3))
-                        except OSError:
-                            row["samples_ms"].append(None)
-                        table.draw(row["samples_ms"], args.samples)
-                        if i+1 < args.samples:
-                            time.sleep(.4)
-                    times = sorted(x for x in row["samples_ms"] if x is not None)
-                    row.update(status="measured", success=len(times), total=args.samples,
-                               median_ms=statistics.median(times) if times else None,
-                               p95_ms=times[math.ceil(.95*len(times))-1] if times else None)
-                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-                    row["error"] = str(exc).replace(token, "[redacted]")
-                    if ctx.get("private_key"):
-                        row["error"] = row["error"].replace(ctx["private_key"], "[redacted]")
-                finally:
-                    peer.stop()
-                    rpc("stop")
-                table.draw(row["samples_ms"], args.samples, done=True, error="error" in row)
-                if "error" in row:
-                    detail = " ".join(row["error"].split())
-                    print("  " + "".join(c for c in detail if c.isprintable())[:100])
-        finally:
-            peer.stop()
-            proc.stdin.close()
-            if not session:
-                try:
-                    proc.wait(5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-    ranked = sorted((r for r in rows if r.get("success", 0)), key=lambda r: (-r["success"], r["median_ms"]))
-    ranking = {proto: [r["profile"] for r in ranked if r["payload"] == proto]
-               for proto in ("tcp", "udp")}
-    path = Path("tunnelbench-" + secrets.token_hex(4) + ".json")
-    path.write_text(json.dumps(dict(iran=args.iran, port=args.port, results=rows,
-                                    ranking=ranking), indent=2))
-    for proto, names in ranking.items():
-        print("Best for", proto.upper(), ":", names[0] if names else "no successful probes")
-    print("Report:", path.resolve())
+            if option=="0":
+                return
+            if option=="1":
+                name=checked_name(input("Instance name: ").strip())
+                addr=host(input("Public Iran IP or hostname: ").strip())
+                print("Carrier:",", ".join(PROTOCOLS))
+                carrier=input("Carrier [wss]: ").strip() or "wss"
+                manual=input("Control port [auto]: ").strip()
+                if manual:
+                    ctrl=port(manual)
+                else:
+                    with socket.socket() as sock:
+                        sock.bind(("",0))
+                        ctrl=sock.getsockname()[1]
+                    print("Selected control port:",ctrl)
+                maps=rules(input("Port mappings (e.g. both:443:8443,tcp:8080:8080): "))
+                create(dict(name=name,host=addr,carrier=carrier,port=ctrl,rules=maps),"iran",secrets.token_hex(32))
+                continue
+            if option=="2":
+                spec,key,cert=unpack(getpass.getpass("Paste private pairing code (hidden): ").strip())
+                print("Destination:",spec["host"],spec["port"],"via",spec["carrier"])
+                print("Mappings (protocol, Iran port, local service port):",spec["rules"])
+                if input("Create this instance? [y/N]: ").lower()=="y":
+                    create(spec,"outside",key,cert)
+                continue
+            check(option in ("3","4","5","6","7","8","9"),"Choose a menu number.")
+            name=choose()
+            svc=unit_name(name)
+            if option=="3":
+                file = ROOT/name
+                cert = file/("server.pem" if (file/"server.pem").exists() else "ca.pem")
+                run("openssl","x509","-noout","-enddate","-in",cert)
+                run("systemctl","show",svc,"-p","ActiveState","-p","SubState","-p","NRestarts","-p","MemoryCurrent","-p","TasksCurrent","-p","LimitNOFILE")
+            elif option=="4":
+                subprocess.run(["journalctl","-u",svc,"--no-pager","-n","50"])
+            elif option=="8":
+                print((ROOT/name/"pairing").read_text() if (ROOT/name/"pairing").exists() else "Pairing codes are stored on the Iran endpoint.")
+            elif option=="9":
+                if input("Type the instance name to remove it: ")==name:
+                    with locked():
+                        run("systemctl","disable","--now",svc)
+                        (UNITS/svc).unlink()
+                        run("systemctl","daemon-reload")
+                        shutil.rmtree(ROOT/name)
+            else:
+                with locked():
+                    cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
+                    run("systemctl",*cmd,svc)
+        except (ValueError,OSError,KeyError,TypeError,subprocess.CalledProcessError) as err:
+            print("Error:",err)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--agent"]:
-        agent()
-    else:
-        try:
-            menu() if len(sys.argv) == 1 else main()
-        except KeyboardInterrupt:
-            sys.exit(130)
-        except (RuntimeError, ValueError, OSError) as error:
-            sys.exit(str(error))
+if __name__=="__main__":
+    try:
+        if sys.argv[1:2]==["--wss"] and len(sys.argv)==6:
+            sys.exit(asyncio.run(wss_service(sys.argv[2],sys.argv[3],port(sys.argv[4]),port(sys.argv[5]))))
+        menu()
+    except (EOFError,KeyboardInterrupt):
+        print()
+    except (ValueError,OSError) as exc:
+        sys.exit(str(exc))
