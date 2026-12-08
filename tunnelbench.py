@@ -267,7 +267,7 @@ def pinned(sock, fingerprint):
     tls = ctx.wrap_socket(sock, server_hostname="tunnelbench")
     if not hmac.compare_digest(hashlib.sha256(tls.getpeercert(True)).hexdigest(), fingerprint):
         tls.close()
-        raise ValueError("کد اتصال با این سرور تطابق ندارد")
+        raise ValueError("The pairing code does not match this server.")
     return tls
 
 
@@ -299,24 +299,24 @@ def random_ports(control=False):
                 raise
             yield port, tcp, udp, coordination
             return
-    raise OSError("پورت آزاد برای تست پیدا نشد")
+    raise OSError("Could not find a free test port.")
 
 
 def show_pairing(mode, port, fingerprint, secret):
-    print(f"پورت تست: {port} TCP/UDP", flush=True)
+    print(f"Test port: {port} TCP/UDP", flush=True)
     if mode == "1":
-        print(f"پورت هماهنگی: {port+1} TCP", flush=True)
-    print("کد اتصال برای سرور خارج:", f"{mode}.{port}.{fingerprint}.{secret.hex()}", flush=True)
+        print(f"Control port: {port+1} TCP", flush=True)
+    print("Pairing code for the server outside Iran:", f"{mode}.{port}.{fingerprint}.{secret.hex()}", flush=True)
 
 
 def parse_code(code, mode):
     parts = code.strip().split(".")
     if len(parts) != 4 or parts[0] != mode:
-        raise ValueError("کد اتصال مربوط به این نوع تست نیست یا ناقص است")
+        raise ValueError("The pairing code is incomplete or belongs to a different test.")
     _, port, fingerprint, secret = parts
     if not (re.fullmatch("[0-9]{1,5}", port) and 1 <= int(port) <= 65534
             and re.fullmatch("[0-9a-f]{64}", fingerprint) and re.fullmatch("[0-9a-f]{32}", secret)):
-        raise ValueError("کد اتصال نامعتبر است")
+        raise ValueError("Invalid pairing code.")
     return int(port), fingerprint, bytes.fromhex(secret)
 
 
@@ -363,14 +363,14 @@ def validate_action(op, args, host, port, echo_ports):
 
 def run_paired(mode, role, host):
     if role == "2":
-        port, fingerprint, secret = parse_code(input("کد اتصال ایران: "), mode)
+        port, fingerprint, secret = parse_code(input("Enter the pairing code from the Iran server: "), mode)
         if mode == "2":
             direct_client(host, port, fingerprint, secret)
             return
         with socket.create_connection((host, port+1), 12) as raw, pinned(raw, fingerprint) as sock:
             sock.settimeout(360)
             sock.sendall(secret)
-            print("به ایران وصل شد. نتیجه روی سرور ایران نمایش داده می‌شود.", flush=True)
+            print("Connected to the Iran server. Results will appear there.", flush=True)
             with Session(sock) as session:
                 agent(session.stdout, session.stdin, (host, port))
         return
@@ -464,7 +464,7 @@ def direct_server():
         port, tcp, udp, _ = ports
         ctx, fingerprint = identity(tmp)
         show_pairing("2", port, fingerprint, secret)
-        print("برای پایان Ctrl+C بزن.", flush=True)
+        print("Press Ctrl+C to stop.", flush=True)
         while True:
             for ready in select.select([tcp, udp], [], [])[0]:
                 try:
@@ -523,22 +523,22 @@ def direct_client(host, port, fingerprint, secret):
         print(f"{mode}: {len(valid)}/12 | median: {median} ms", flush=True)
     path = Path("transportbench-"+secrets.token_hex(4)+".json")
     path.write_text(json.dumps(dict(iran=host, port=port, results=results), indent=2))
-    print("گزارش:", path.resolve())
+    print("Report:", path.resolve())
 
 
 def choice(prompt):
     while True:
-        answer = input(prompt).strip().translate(str.maketrans("۱۲", "12"))
+        answer = input(prompt).strip().translate(str.maketrans("\u06f1\u06f2", "12"))
         if answer in ("1", "2"):
             return answer
-        print("۱ یا ۲ را وارد کن.")
+        print("Enter 1 or 2.")
 
 
 def menu():
     os.umask(0o077)
-    mode = choice("۱) تست تونل\n۲) تست ترنسپورت\nانتخاب: ")
-    role = choice("۱) سرور ایران\n۲) سرور خارج\nنقش این سرور: ")
-    host = str(ipaddress.IPv4Address(input("IPv4 عمومی سرور ایران: ").strip()))
+    mode = choice("1) Tunnel test\n2) Transport test\nSelect a test: ")
+    role = choice("1) Iran server\n2) Server outside Iran\nSelect the role of this server: ")
+    host = str(ipaddress.IPv4Address(input("Public IPv4 address of the Iran server: ").strip()))
     run_paired(mode, role, host)
 
 
@@ -566,7 +566,7 @@ def main(argv=None, session=None):
     if args.port is None:
         with random_ports() as ports:
             args.port = ports[0]
-        print("پورت تست:", args.port, flush=True)
+        print("Test port:", args.port, flush=True)
     if not 1 <= args.samples <= 1000 or not 1 <= args.port <= 65535:
         parser.error("invalid --samples or --port")
     source = Path(__file__).read_text()
