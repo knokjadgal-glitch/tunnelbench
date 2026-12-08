@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import getpass
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -147,6 +148,62 @@ def unpack(code):
     check(re.fullmatch("[0-9a-f]{64}",data["token"]),"Invalid token.")
     ssl.PEM_cert_to_DER_cert(data["cert"])
     return spec, data["token"], data["cert"]
+
+
+def password_key(password, salt):
+    check(bool(password), "Enter a tunnel password.")
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000).hex()
+
+
+def password_pairing(spec, key, cert, salt):
+    raw = json.dumps([connection(spec), cert, salt.hex()], separators=(",", ":")).encode()
+    tag = hmac.digest(bytes.fromhex(key), b"TJ2:" + raw, "sha256")
+    return "TJ2." + base64.urlsafe_b64encode(tag + raw).decode()
+
+
+def join_details(code, name, ctrl, password):
+    check(code.startswith("TJ2.") and len(code) < 65536, "Paste the setup code from the new Iran endpoint.")
+    packet = base64.b64decode(code[4:], altchars=b"-_", validate=True)
+    tag, raw = packet[:32], packet[32:]
+    spec, cert, salt_hex = json.loads(raw)
+    check(isinstance(salt_hex, str) and re.fullmatch("[0-9a-f]{32}", salt_hex), "Invalid setup code.")
+    key = password_key(password, bytes.fromhex(salt_hex))
+    expected = hmac.digest(bytes.fromhex(key), b"TJ2:" + raw, "sha256")
+    check(hmac.compare_digest(tag, expected), "Incorrect tunnel password or damaged setup code.")
+    spec = connection(spec)
+    check(spec["name"] == name and spec["port"] == ctrl, "Tunnel name and port must match the Iran endpoint.")
+    ssl.PEM_cert_to_DER_cert(cert)
+    return spec, key, cert
+
+
+def create_wizard():
+    print("\nWhich server are you on?\n  1  Iran\n  2  Outside Iran")
+    role = input("Select [1/2]: ").strip()
+    check(role in ("1", "2"), "Select 1 or 2.")
+    name = checked_name(input("Tunnel name: ").strip())
+    answer = input("Tunnel port [auto]: " if role == "1" else "Tunnel port: ").strip()
+    if not answer and role == "1":
+        with socket.socket() as sock:
+            sock.bind(("", 0))
+            ctrl = sock.getsockname()[1]
+        print("Tunnel port:", ctrl)
+    else:
+        ctrl = port(answer)
+    password = getpass.getpass("Tunnel password (hidden): ")
+    check(bool(password), "Enter a tunnel password.")
+    if role == "2":
+        code = input("Paste setup code from Iran: ").strip()
+        spec, key, cert = join_details(code, name, ctrl, password)
+        create(spec, "outside", key, cert)
+        return
+    entries = input("Forward ports (443,8080 or tcp:443:8443,both:8080:8080): ").split(",")
+    maps = rules(",".join("tcp:{0}:{0}".format(x.strip()) if x.strip().isdigit() else x.strip() for x in entries))
+    addr = host(input("Public Iran IP or hostname: ").strip())
+    print("Available transports:", ", ".join(PROTOCOLS))
+    carrier = input("Transport [wss]: ").strip().lower() or "wss"
+    salt = secrets.token_bytes(16)
+    spec = dict(name=name, host=addr, carrier=carrier, port=ctrl, rules=maps)
+    create(spec, "iran", password_key(password, salt), salt=salt)
 
 
 def install_engine():
@@ -303,7 +360,7 @@ def locked():
         yield
 
 
-def create(spec, role, token, cert=None):
+def create(spec, role, token, cert=None, salt=None):
     spec = connection(spec)
     dest = ROOT/spec["name"]
     service = unit_name(spec["name"])
@@ -325,7 +382,7 @@ def create(spec, role, token, cert=None):
                 if spec["carrier"]=="wss":
                     shutil.copyfile(__file__,stage/"relay.py")
                 cert = certificate(stage)
-                (stage/"pairing").write_text(pairing(spec,token,cert))
+                (stage/"pairing").write_text(password_pairing(spec,token,cert,salt))
             else:
                 (stage/"ca.pem").write_text(cert)
             (stage/"config.toml").write_text(config(spec,role,token))
@@ -373,26 +430,13 @@ def menu():
     check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
     os.umask(0o077)
     while True:
-        print("\nTJ TUNNEL\n  1  Create Iran endpoint\n  2  Join from outside Iran\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n  0  Exit")
+        print("\nTJ TUNNEL\n  1  Create tunnel\n  2  Import legacy TJ1 pairing code\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n  0  Exit")
         option=input("Select: ").strip()
         try:
             if option=="0":
                 return
             if option=="1":
-                name=checked_name(input("Instance name: ").strip())
-                addr=host(input("Public Iran IP or hostname: ").strip())
-                print("Carrier:",", ".join(PROTOCOLS))
-                carrier=input("Carrier [wss]: ").strip() or "wss"
-                manual=input("Control port [auto]: ").strip()
-                if manual:
-                    ctrl=port(manual)
-                else:
-                    with socket.socket() as sock:
-                        sock.bind(("",0))
-                        ctrl=sock.getsockname()[1]
-                    print("Selected control port:",ctrl)
-                maps=rules(input("Port mappings (e.g. both:443:8443,tcp:8080:8080): "))
-                create(dict(name=name,host=addr,carrier=carrier,port=ctrl,rules=maps),"iran",secrets.token_hex(32))
+                create_wizard()
                 continue
             if option=="2":
                 spec,key,cert=unpack(getpass.getpass("Paste private pairing code (hidden): ").strip())
