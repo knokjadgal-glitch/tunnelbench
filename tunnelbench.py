@@ -24,7 +24,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -163,7 +163,7 @@ def password_pairing(spec, key, cert, salt):
     return "TJ2." + base64.urlsafe_b64encode(tag + raw).decode()
 
 
-def join_details(code, name, ctrl, password):
+def join_details(code, ctrl, password):
     check(code.startswith("TJ2.") and len(code) < 65536, "Paste the setup code from the new Iran endpoint.")
     packet = base64.b64decode(code[4:], altchars=b"-_", validate=True)
     tag, raw = packet[:32], packet[32:]
@@ -173,7 +173,7 @@ def join_details(code, name, ctrl, password):
     expected = hmac.digest(bytes.fromhex(key), b"TJ2:" + raw, "sha256")
     check(hmac.compare_digest(tag, expected), "Incorrect tunnel password or damaged setup code.")
     spec = connection(spec)
-    check(spec["name"] == name and spec["port"] == ctrl, "Tunnel name and port must match the Iran endpoint.")
+    check(spec["port"] == ctrl, "Tunnel port must match the Iran endpoint.")
     ssl.PEM_cert_to_DER_cert(cert)
     return spec, key, cert
 
@@ -242,17 +242,20 @@ def create_wizard():
     role = field("Create tunnel / Server role", "Select [1/2]: ", select_role,
                  "Which server are you on?\n  [1] Iran\n  [2] Outside Iran")
     label = "Iran" if role == "1" else "Outside Iran"
-    name = field(f"{label} / Name", "Tunnel name: ", checked_name)
-    title = f"{label} / {name}"
+    display = field(f"{label} / Name", "Local name [optional]: ",
+                    hint="For this server only. Press Enter to skip.")
+    display = "".join(ch for ch in display if ch.isprintable() or ch == "\u200c")
+    name = "tj-" + secrets.token_hex(8)
+    title = f"{label} / {display}" if display else label
     ctrl = field(title + " / Port", "Tunnel port [auto]: " if role == "1" else "Tunnel port: ",
                  lambda value: selected_port(value, role == "1"))
     password = field(title + " / Password", "Tunnel password (hidden): ", nonempty,
                      hint=f"Tunnel port: {ctrl}", hidden=True)
     if role == "2":
         code = field(title + " / Pairing", "Paste setup code from Iran: ")
-        spec, key, cert = join_details(code, name, ctrl, password)
+        spec, key, cert = join_details(code, ctrl, password)
         page(title + " / Setup")
-        create(spec, "outside", key, cert)
+        create(dict(spec, name=name), "outside", key, cert, display=display)
         return
     maps = field(title + " / Forward ports", "Forward ports: ", forwards,
                  "Example: 443,8080 or tcp:443:8443,both:8080:8080")
@@ -261,7 +264,7 @@ def create_wizard():
     salt = secrets.token_bytes(16)
     page(title + " / Setup")
     spec = dict(name=name, host=addr, carrier=carrier, port=ctrl, rules=maps)
-    create(spec, "iran", password_key(password, salt), salt=salt)
+    create(spec, "iran", password_key(password, salt), salt=salt, display=display)
 
 
 def install_engine():
@@ -418,7 +421,7 @@ def locked():
         yield
 
 
-def create(spec, role, token, cert=None, salt=None):
+def create(spec, role, token, cert=None, salt=None, display=""):
     spec = connection(spec)
     dest = ROOT/spec["name"]
     service = unit_name(spec["name"])
@@ -444,7 +447,7 @@ def create(spec, role, token, cert=None, salt=None):
             else:
                 (stage/"ca.pem").write_text(cert)
             (stage/"config.toml").write_text(config(spec,role,token))
-            (stage/"instance.json").write_text(json.dumps(dict(role=role,spec=spec)))
+            (stage/"instance.json").write_text(json.dumps(dict(role=role,spec=spec,label=display or name_for_display(spec,role)), ensure_ascii=False))
             binary = BIN/("frps" if role=="iran" else "frpc")
             run(binary,"verify","-c","config.toml",cwd=stage)
             stage.rename(dest)
@@ -471,13 +474,17 @@ def create(spec, role, token, cert=None, salt=None):
         print("Use Logs to confirm successful login and each proxy registration.")
 
 
+def name_for_display(spec, role):
+    return f"{role}-{spec['port']}"
+
+
 def choose():
     names = instances()
     check(names,"No TJ tunnels on this server yet.")
     for i,name in enumerate(names,1):
         m=json.loads((ROOT/name/"instance.json").read_text())
         state=subprocess.run(["systemctl","is-active",unit_name(name)],capture_output=True,text=True).stdout.strip()
-        print(f"  {i}. {name:<24} {m['role']:<8} {m['spec']['carrier']:<12} {state}")
+        print(f"  {i}. {m.get('label',name):<24} {m['role']:<8} {m['spec']['carrier']:<12} {state}")
     i=int(input("Instance number: "))
     check(1<=i<=len(names),"Unknown instance.")
     return names[i-1]
@@ -622,7 +629,9 @@ def menu():
             check(option in ("3","4","5","6","7","8","9"),"Choose a menu number.")
             page("Select tunnel")
             name=choose()
-            page(name)
+            metadata = json.loads((ROOT/name/"instance.json").read_text())
+            local_label = metadata.get("label",name)
+            page(local_label)
             svc=unit_name(name)
             if option=="3":
                 file = ROOT/name
@@ -634,7 +643,7 @@ def menu():
             elif option=="8":
                 print((ROOT/name/"pairing").read_text() if (ROOT/name/"pairing").exists() else "Pairing codes are stored on the Iran endpoint.")
             elif option=="9":
-                if input("Type the instance name to remove it: ")==name:
+                if input(f"Type {name} to remove {local_label}: ")==name:
                     with locked():
                         run("systemctl","disable","--now",svc)
                         (UNITS/svc).unlink()
