@@ -505,9 +505,70 @@ def direct_probe(mode, host, port, fingerprint, secret):
     return round(1000*(time.monotonic()-start), 2)
 
 
+def interactive():
+    return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+
+
+def ink(text, color):
+    if interactive() and "NO_COLOR" not in os.environ:
+        return f"\033[{color}m{text}\033[0m"
+    return text
+
+
+def heading(title):
+    width = min(shutil.get_terminal_size().columns, 64)
+    print("\n" + ink("TUNNELBENCH", "1;96") + "  /  " + ink(title, "1"))
+    print(ink("-" * width, "36"))
+
+
+class ResultsTable:
+    def __init__(self, title, total):
+        self.total = total
+        self.index = 0
+        self.compact = shutil.get_terminal_size().columns < 70
+        heading(title)
+        if not self.compact:
+            print(ink(f"{'TEST':<25} {'STATUS':<10} {'REPLIES':>8} {'MEDIAN':>10}  SAMPLES", "2"))
+
+    def start(self, name):
+        self.index += 1
+        self.name = name
+        if interactive():
+            self.live(f"[{self.index}/{self.total}] {name}  Starting...")
+        else:
+            print(f"[{self.index}/{self.total}] {name}", flush=True)
+
+    def live(self, line):
+        width = max(1, shutil.get_terminal_size().columns - 1)
+        print("\r\033[2K" + ink(line[:width], "96"), end="", flush=True)
+
+    def draw(self, values, total, done=False, error=False):
+        if not done and not interactive():
+            return
+        valid = [v for v in values if v is not None]
+        median = f"{statistics.median(valid):.1f} ms" if valid else "--"
+        trail = "".join("." if v is not None else "x" for v in values[-12:])
+        status = "TESTING"
+        if done:
+            status = "SETUP ERR" if error else "PASS" if len(valid) == total else "PARTIAL" if valid else "FAILED"
+        replies = "--" if error else f"{len(valid)}/{len(values)}"
+        if self.compact:
+            line = f"{self.name}  {status}  {replies}  {median}"
+        else:
+            line = f"{self.name:<25} {status:<10} {replies:>8} {median:>10}  {trail}"
+        if done:
+            color = {"PASS":"92", "PARTIAL":"93", "FAILED":"91", "SETUP ERR":"91"}[status]
+            print(("\r\033[2K" if interactive() else "") + line.replace(status, ink(status, color), 1), flush=True)
+        else:
+            self.live(line)
+
+
 def direct_client(host, port, fingerprint, secret):
     results = {}
-    for mode in ("TCP", "UDP", "TLS", "WS", "WSS"):
+    modes = ("TCP", "UDP", "TLS", "WS", "WSS")
+    table = ResultsTable("Transport test", len(modes))
+    for mode in modes:
+        table.start(mode)
         values = []
         last_error = None
         for _ in range(12):
@@ -516,11 +577,16 @@ def direct_client(host, port, fingerprint, secret):
             except (OSError, ValueError) as exc:
                 values.append(None)
                 last_error = str(exc)
+            table.draw(values, 12)
             time.sleep(.15)
         valid = sorted(x for x in values if x is not None)
         median = statistics.median(valid) if valid else None
         results[mode] = dict(samples_ms=values, median_ms=median, success=len(valid), total=len(values), last_error=last_error)
-        print(f"{mode}: {len(valid)}/12 | median: {median} ms", flush=True)
+        table.draw(values, 12, done=True)
+    measured = [m for m in modes if results[m]["success"]]
+    if measured:
+        best = min(measured, key=lambda m: (-results[m]["success"], results[m]["median_ms"]))
+        print("\nBest in this run:", ink(best, "1;92"))
     path = Path("transportbench-"+secrets.token_hex(4)+".json")
     path.write_text(json.dumps(dict(iran=host, port=port, results=results), indent=2))
     print("Report:", path.resolve())
@@ -536,7 +602,11 @@ def choice(prompt):
 
 def menu():
     os.umask(0o077)
-    mode = choice("1) Tunnel test\n2) Transport test\nSelect a test: ")
+    heading("Test menu")
+    print(ink("  [1]  Tunnel test", "1;96") + "\n       Compare tunnel engines and transports.\n")
+    print(ink("  [2]  Transport test", "1;96") + "\n       Probe TCP, UDP, TLS, WS and WSS directly.\n")
+    mode = choice("Select [1-2]: ")
+    heading("Server role")
     role = choice("1) Iran server\n2) Server outside Iran\nSelect the role of this server: ")
     host = str(ipaddress.IPv4Address(input("Public IPv4 address of the Iran server: ").strip()))
     run_paired(mode, role, host)
@@ -590,11 +660,12 @@ def main(argv=None, session=None):
             key_hex, tcp, udp = reply(proc, 120)
             key = bytes.fromhex(key_hex)
             unavailable = {}
+            table = ResultsTable("Tunnel test", len(profiles))
             for profile in profiles:
                 name, exe, proto = (profile[k] for k in ("name", "engine", "payload"))
                 if proto not in ("tcp", "udp"):
                     raise ValueError("unknown probe protocol " + proto)
-                print("Testing", name, flush=True)
+                table.start(name)
                 row = {"profile": name, "payload": proto, "status": "setup_error", "samples_ms": []}
                 rows.append(row)
                 ctx = {}
@@ -649,6 +720,7 @@ def main(argv=None, session=None):
                             row["samples_ms"].append(probe(entry, key, proto, 3))
                         except OSError:
                             row["samples_ms"].append(None)
+                        table.draw(row["samples_ms"], args.samples)
                         if i+1 < args.samples:
                             time.sleep(.4)
                     times = sorted(x for x in row["samples_ms"] if x is not None)
@@ -662,7 +734,10 @@ def main(argv=None, session=None):
                 finally:
                     peer.stop()
                     rpc("stop")
-                print(json.dumps({k:v for k,v in row.items() if k != "samples_ms"}), flush=True)
+                table.draw(row["samples_ms"], args.samples, done=True, error="error" in row)
+                if "error" in row:
+                    detail = " ".join(row["error"].split())
+                    print("  " + "".join(c for c in detail if c.isprintable())[:100])
         finally:
             peer.stop()
             proc.stdin.close()
