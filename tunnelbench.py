@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import re
 import select
+import shlex
 import secrets
 import shutil
 import socket
@@ -26,7 +27,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -1010,12 +1011,38 @@ def server_dashboard():
         previous = current
 
 
+def install_shortcut():
+    target = Path("/usr/local/bin/ba")
+    manager = Path(__file__).resolve()
+    command = "#!/bin/sh\nexec /usr/bin/python3 -I " + shlex.quote(str(manager)) + ' "$@"\n'
+    try:
+        existing = shutil.which("ba")
+        if existing and Path(existing) != target:
+            return f"Shortcut skipped: {existing} already provides ba."
+        if target.is_symlink() or target.exists():
+            if target.is_file() and not target.is_symlink() and target.read_bytes() == command.encode():
+                return ""
+            return f"Shortcut skipped: {target} already exists."
+        target.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent) as tmp:
+            tmp.write(command.encode())
+            tmp.flush()
+            os.fchmod(tmp.fileno(),0o755)
+            os.link(tmp.name,target)
+    except OSError as exc:
+        return f"Could not install ba: {exc}"
+    return ""
+
+
 def menu():
     check(os.geteuid()==0,"Run this manager with sudo.")
     check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
     os.umask(0o077)
+    shortcut_notice = install_shortcut()
     while True:
         page("Main menu")
+        if shortcut_notice:
+            print(shortcut_notice)
         print("  1  Create tunnel\n  2  Manage tunnels\n  3  Live server status\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n  0  Exit")
         option=number(input("Select: "))
         try:
