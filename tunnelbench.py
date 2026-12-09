@@ -27,7 +27,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -112,7 +112,7 @@ def config(spec, role, token):
     pool, _ = resources()
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
     c = spec["carrier"]
-    if c == "tcp":
+    if c in ("tcp","websocket","wss"):
         pool = min(4, pool)
         common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
@@ -449,10 +449,33 @@ def locked():
         yield
 
 
+def tune_tcp_windows(base, settings_file):
+    # Raise only the on-demand ceiling. Each socket still starts at the kernel default.
+    lines = []
+    for key in ("tcp_rmem","tcp_wmem"):
+        node = base/key
+        minimum, default, maximum = map(int,node.read_text().split())
+        values = f"{minimum} {default} {max(maximum,16 << 20)}"
+        if maximum < 16 << 20:
+            node.write_text(values + "\n")
+        lines.append(f"net.ipv4.{key} = {values}\n")
+    auto = base/"tcp_moderate_rcvbuf"
+    if auto.read_text().strip() != "1":
+        auto.write_text("1\n")
+    lines.append("net.ipv4.tcp_moderate_rcvbuf = 1\n")
+    data = "".join(lines).encode()
+    if not settings_file.exists() or settings_file.read_bytes() != data:
+        atomic_write(settings_file,data,0o644)
+
+
 def tune_network():
-    """Apply the kernel's BBR implementation to new TCP sockets on this host."""
+    """Apply host TCP tuning where the kernel supports it."""
+    base = Path("/proc/sys/net/ipv4")
     try:
-        base = Path("/proc/sys/net/ipv4")
+        tune_tcp_windows(base, Path("/etc/sysctl.d/99-tj-tunnel-windows.conf"))
+    except (OSError,ValueError) as exc:
+        print(f"TCP window tuning incomplete: {exc}")
+    try:
         current = base/"tcp_congestion_control"
         available = base/"tcp_available_congestion_control"
         if "bbr" not in available.read_text().split() and shutil.which("modprobe"):
@@ -753,13 +776,13 @@ def sync_runtime():
         binary = BIN/("frps" if role=="iran" else "frpc")
         run(binary, "verify", "-c", "config.toml", cwd=folder)
         svc = unit_name(name)
-        if spec["carrier"] == "tcp":
+        if spec["carrier"] in ("tcp","websocket","wss"):
             cfg = folder/"config.toml"
             before = cfg.read_bytes()
             after = re.sub(rb"(?m)^transport\.tcpMux = true$", b"transport.tcpMux = false", before)
-            if role == "iran":
+            if role == "iran" and spec["carrier"] == "tcp":
                 after = after.replace(b"transport.maxPoolCount = 16\n",b"transport.maxPoolCount = 32\n",1)
-            else:
+            elif role == "outside":
                 size = min(4, resources()[0])
                 after = re.sub(rb"(?m)^transport\.poolCount = \d+$",
                                f"transport.poolCount = {size}".encode(),after,count=1)
