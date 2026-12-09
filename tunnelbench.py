@@ -25,7 +25,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -110,6 +110,8 @@ def config(spec, role, token):
     pool, _ = resources()
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
     c = spec["carrier"]
+    if c == "tcp":
+        common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
         ports = sorted({r for _,r,_ in spec["rules"]})
         common += f'bindAddr = "0.0.0.0"\nbindPort = {spec["port"]}\n'
@@ -426,7 +428,11 @@ def check_ports(spec, previous=None, active=False):
     for kind,n in wanted:
         with socket.socket(type=socket.SOCK_STREAM if kind=="tcp" else socket.SOCK_DGRAM) as s:
             try:
+                if kind == "tcp":
+                    s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                 s.bind(("",n))
+                if kind == "tcp":
+                    s.listen(1)
             except OSError as err:
                 raise ValueError(f"{n}/{kind} unavailable: {err}") from err
 
@@ -503,6 +509,21 @@ def name_for_display(spec, role):
     return f"{role}-{spec['port']}"
 
 
+def remove_tunnel(name, label):
+    svc = unit_name(name)
+    page("Delete tunnel / " + label)
+    print(f"This removes {label} ({name}) and its settings on this server.")
+    if input("Type DELETE to confirm: ").strip() != "DELETE":
+        print("Deletion cancelled.")
+        return
+    with locked():
+        run("systemctl","disable","--now",svc)
+        (UNITS/svc).unlink(missing_ok=True)
+        run("systemctl","daemon-reload")
+        shutil.rmtree(ROOT/name)
+    print("Tunnel deleted.")
+
+
 def edit_tunnel(name):
     folder = ROOT/name
     meta_path = folder/"instance.json"
@@ -515,16 +536,23 @@ def edit_tunnel(name):
     mapping = ",".join(f"{p}:{r}:{l}" for p,r,l in spec["rules"])
     page("Manage tunnel / " + title)
     print(f"{role}   {spec['host']}:{spec['port']}   {spec['carrier']}\nForwards: {mapping}\n")
-    print("  1  Edit local name\n  2  Edit connection and forwards")
+    print("  1  Edit local name\n  2  Edit tunnel port")
     if role == "outside":
         print("  3  Apply updated pairing code from Iran")
     else:
         print("  3  Show current pairing code")
-    print("  0  Back")
+    print("  4  Edit transport\n  5  Edit forward ports\n  6  Edit Iran address")
+    print("  7  Edit password" if role == "iran" else "  7  Apply password changed on Iran")
+    print("  9  Delete tunnel\n  0  Back")
     action = number(input("Select: "))
     if action == "0":
         return
-    check(action in ("1","2","3"), "Choose a listed option.")
+    check(action in ("1","2","3","4","5","6","7","9"), "Choose a listed option.")
+    if action == "9":
+        remove_tunnel(name,title)
+        return
+    if action == "7" and role == "outside":
+        action = "3"
     if action == "1":
         label = field("Local name", "New label (Enter for automatic): ")
         label = "".join(c for c in label if c.isprintable() or c == "\u200c")
@@ -550,14 +578,19 @@ def edit_tunnel(name):
         spec["name"] = name
     else:
         new_key = None
-        for key, prompt, convert in (("host","Iran address",host),("port","Tunnel port",port),
-                                     ("carrier","Transport",transport),("rules","Forward ports",forwards)):
+        if action == "7":
+            password = field("Edit password", "New tunnel password: ", nonempty, hidden=True)
+        else:
+            key, prompt, convert = {
+                "2": ("port", "Tunnel port", port),
+                "4": ("carrier", "Transport", transport),
+                "5": ("rules", "Forward ports", forwards),
+                "6": ("host", "Iran address", host),
+            }[action]
             current = mapping if key == "rules" else spec[key]
             hint = ", ".join(PROTOCOLS) if key == "carrier" else ""
             spec[key] = field("Edit / " + prompt,f"{prompt} [{current}]: ",
                               lambda v: convert(v) if v else spec[key],hint)
-        if role == "iran":
-            password = field("Edit / Password","New password (Enter to keep): ",hidden=True)
     spec = connection(spec)
     page("Review changes")
     print(f"{spec['host']}:{spec['port']} via {spec['carrier']}\nForward ports: {spec['rules']}")
@@ -690,6 +723,17 @@ def sync_runtime():
         binary = BIN/("frps" if role=="iran" else "frpc")
         run(binary, "verify", "-c", "config.toml", cwd=folder)
         svc = unit_name(name)
+        if spec["carrier"] == "tcp":
+            cfg = folder/"config.toml"
+            before = cfg.read_bytes()
+            after = re.sub(rb"(?m)^transport\.tcpMux = true$", b"transport.tcpMux = false", before)
+            if before != after:
+                with tempfile.NamedTemporaryFile(dir=folder, suffix=".toml") as tmp:
+                    tmp.write(after)
+                    tmp.flush()
+                    run(binary, "verify", "-c", tmp.name, cwd=folder)
+                changes.append((cfg,before,after))
+                services.add(svc)
         path = UNITS/svc
         before = path.read_bytes()
         after = unit(spec, role).encode()
@@ -819,12 +863,7 @@ def menu():
             elif option=="8":
                 print((ROOT/name/"pairing").read_text() if (ROOT/name/"pairing").exists() else "Pairing codes are stored on the Iran endpoint.")
             elif option=="9":
-                if input(f"Type {name} to remove {local_label}: ")==name:
-                    with locked():
-                        run("systemctl","disable","--now",svc)
-                        (UNITS/svc).unlink()
-                        run("systemctl","daemon-reload")
-                        shutil.rmtree(ROOT/name)
+                remove_tunnel(name,local_label)
             else:
                 with locked():
                     cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
