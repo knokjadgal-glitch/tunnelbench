@@ -30,7 +30,7 @@ import threading
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.2.0"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -39,7 +39,13 @@ DIGESTS = {
 ROOT = Path("/etc/tj-tunnel")
 BIN = Path("/opt/tj-tunnel") / VERSION
 UNITS = Path("/etc/systemd/system")
-PROTOCOLS = ("tcp", "websocket", "wss", "quic", "kcp")
+BASE_PROTOCOLS = ("tcp", "websocket", "wss", "quic", "kcp")
+VARIANTS = {"ws-mux": "websocket", "wss-mux": "wss", "tcp-separate": "tcp"}
+PROTOCOLS = ("tcp", "websocket", "ws-mux", "tcp-separate", "wss", "wss-mux", "quic", "kcp")
+
+
+def wire_protocol(carrier):
+    return VARIANTS.get(carrier, carrier)
 LOG = 'log.to = "console"\nlog.level = "info"\nlog.disablePrintColor = true\n'
 
 
@@ -117,15 +123,16 @@ def resources():
 def config(spec, role, token):
     pool, _ = resources()
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
-    c = spec["carrier"]
+    carrier = spec["carrier"]
+    c = wire_protocol(carrier)
     if c == "tcp":
         # FRPS logs each accepted user connection at info level.
         common = common.replace('log.level = "info"', 'log.level = "warn"')
     if c in ("tcp","websocket","wss"):
         pool = min(4, pool)
-        if c == "tcp":
+        if carrier == "tcp":
             pool = 1
-        else:
+        if carrier in ("websocket", "wss", "tcp-separate"):
             common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
         ports = sorted({r for _,r,_ in spec["rules"]})
@@ -434,7 +441,7 @@ def unit(spec, role):
     binary = "frps" if role=="iran" else "frpc"
     credential_dir = Path("/run/credentials") / unit_name(spec["name"])
     command = f"{BIN/binary} -c {credential_dir}/config.toml"
-    if role=="iran" and spec["carrier"]=="wss":
+    if role=="iran" and wire_protocol(spec["carrier"]) == "wss":
         credentials.append("relay.py")
         command = f'/usr/bin/python3 {credential_dir}/relay.py --wss {BIN/binary} {credential_dir}/config.toml {spec["port"]} {spec["inner"]}'
     lines = "".join(f"LoadCredential={x}:{directory/x}\n" for x in credentials)
@@ -573,7 +580,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
     with locked():
         check(not dest.exists() and not target.exists(),"That instance name already exists.")
         if role=="iran":
-            if spec["carrier"]=="wss":
+            if wire_protocol(spec["carrier"]) == "wss":
                 with socket.socket() as sock:
                     sock.bind(("127.0.0.1",0))
                     spec["inner"]=sock.getsockname()[1]
@@ -584,7 +591,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
             stage = Path(temp)/"instance"
             stage.mkdir(mode=0o700)
             if role=="iran":
-                if spec["carrier"]=="wss":
+                if wire_protocol(spec["carrier"]) == "wss":
                     shutil.copyfile(__file__,stage/"relay.py")
                 cert = certificate(stage)
                 (stage/"pairing").write_text(password_pairing(spec,token,cert,salt))
@@ -727,7 +734,7 @@ def edit_tunnel(name):
         key = new_key or match[1]
         active = subprocess.run(["systemctl","is-active","--quiet",svc]).returncode == 0
         if role == "iran":
-            if spec["carrier"] == "wss":
+            if wire_protocol(spec["carrier"]) == "wss":
                 occupied = {spec["port"], *(r for _,r,_ in spec["rules"])}
                 inner = old.get("inner")
                 while inner is None or inner in occupied:
@@ -868,7 +875,7 @@ def sync_runtime():
             changes.append((path,before,after))
             services.add(svc)
         relay = folder/"relay.py"
-        if role=="iran" and spec["carrier"]=="wss":
+        if role=="iran" and wire_protocol(spec["carrier"]) == "wss":
             old = relay.read_bytes()
             if relay_code(old) != relay_code(source):
                 changes.append((relay,old,source))
@@ -950,7 +957,7 @@ def byte_size(value):
 def tcp_details(meta):
     spec = meta["spec"]
     print(f"Transport: {spec['carrier']}   Tunnel port: {spec['port']}")
-    if spec["carrier"] not in ("tcp","websocket","wss") or not shutil.which("ss"):
+    if wire_protocol(spec["carrier"]) not in ("tcp","websocket","wss") or not shutil.which("ss"):
         return
     side = "sport" if meta["role"] == "iran" else "dport"
     result = subprocess.run(["ss","-Htin","state","established",side,"=",f":{port(spec['port'])}"],
@@ -1227,7 +1234,7 @@ def test_engine(folder,spec,role,key):
     path.write_text(content)
     binary = BIN/("frps" if role == "iran" else "frpc")
     cmd = [binary,"-c",path]
-    if role == "iran" and spec["carrier"] == "wss":
+    if role == "iran" and wire_protocol(spec["carrier"]) == "wss":
         cmd = [sys.executable,Path(__file__).resolve(),"--wss",binary,path,str(spec["port"]),str(spec["inner"])]
     env = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy")}
     with (folder/"probe.log").open("wb") as log:
@@ -1326,7 +1333,7 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
 
 def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results):
     if iran:
-        send_frame(ctrl,{"snapshots":True,"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
+        send_frame(ctrl,{"transports":PROTOCOLS,"snapshots":True,"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
         print(tone("Measuring the direct connection...", "accent"), flush=True)
         results["direct"] = probe_measure(ctrl,block)
     else:
@@ -1336,8 +1343,11 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
         print(tone("Measuring the direct connection...", "accent"), flush=True)
         probe_responder(ctrl,block)
     ctrl.settimeout(90)  # Covers registration, a bounded measurement and cleanup.
-    for i,carrier in enumerate(PROTOCOLS,1):
-        print(tone(f"[{i}/{len(PROTOCOLS)}]", "accent"), f"Testing {carrier}", flush=True)
+    # Older peers always run the five original probes in a fixed order.
+    # Their first cleanup acknowledgement also serves as capability discovery.
+    schedule = list(BASE_PROTOCOLS)
+    for i,carrier in enumerate(schedule,1):
+        print(tone(f"[{i}]", "accent"), f"Testing {carrier}", flush=True)
         with test_listener("127.0.0.1") as local:
             local_port = local.getsockname()[1]
             if iran:
@@ -1347,7 +1357,7 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
                 public = port(read_frame(ctrl))
             spec = dict(name="tj-test",host=addr,carrier=carrier,port=carrier_port,
                         rules=[["tcp",public,local_port]])
-            if iran and carrier == "wss":
+            if iran and wire_protocol(carrier) == "wss":
                 with test_listener("127.0.0.1") as inner:
                     spec["inner"] = inner.getsockname()[1]
             with test_engine(folder,spec,"iran" if iran else "outside",key) as proc:
@@ -1382,6 +1392,8 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
             if iran:
                 peer = read_frame(ctrl)
                 check(peer == "closed" or isinstance(peer, dict), "Peer cleanup failed.")
+                if i == 1 and isinstance(peer, dict) and isinstance(peer.get("transports"), list):
+                    schedule[1:] = [p for p in PROTOCOLS[1:] if p in peer["transports"]]
                 if "error" in results[carrier]:
                     for side, reason in (("Iran", probe_error(folder)),
                                          ("Outside", peer.get("error") if isinstance(peer, dict) else "")):
@@ -1390,7 +1402,9 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
                 if isinstance(peer, dict) and peer.get("snapshots"):
                     send_frame(ctrl, results)
             else:
-                reply = {"error": probe_error(folder), "snapshots": True}
+                reply = {"error": probe_error(folder), "snapshots": True, "transports": PROTOCOLS}
+                if i == 1 and isinstance(info.get("transports"), list):
+                    schedule[1:] = [p for p in info["transports"][1:] if p in PROTOCOLS]
                 send_frame(ctrl, reply if info.get("diagnostics") else "closed")
                 if info.get("snapshots"):
                     results.update(read_frame(ctrl))
