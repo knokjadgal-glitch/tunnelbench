@@ -26,10 +26,11 @@ import subprocess
 import sys
 import tarfile
 import time
+import threading
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -1197,8 +1198,9 @@ def tester_results(results):
     def detail(row):
         return (f"DOWN {row['down']:.2f}   UP {row['up']:.2f}   "
                 f"RTT {row['rtt']:.1f} ms   RTT range {row['spread']:.1f} ms")
-    print("\nDIRECT TCP + TLS   " + detail(results["direct"]))
-    ranked = [(k,results[k]) for k in PROTOCOLS if "down" in results[k]]
+    if "direct" in results:
+        print("\nDIRECT TCP + TLS   " + detail(results["direct"]))
+    ranked = [(k,results[k]) for k in PROTOCOLS if "down" in results.get(k, {})]
     ranked.sort(key=lambda item:(-min(item[1]["down"],item[1]["up"]),item[1]["rtt"]))
     print("\n" + tone("Transport ranking", "accent"))
     print("Best first by two-way speed, then by latency.")
@@ -1208,7 +1210,9 @@ def tester_results(results):
         peak = min(ranked[0][1]["down"],ranked[0][1]["up"])
         meter(f"{pos}. {carrier}",100*min(row["up"],row["down"])/peak,detail(row),traffic=True)
     for carrier in PROTOCOLS:
-        if carrier not in dict(ranked):
+        if carrier not in results:
+            print(f"  {carrier:<10} No result")
+        elif carrier not in dict(ranked):
             print(f"  {carrier:<10} {tone('Failed', 'error')}   {results[carrier]['error']}")
 
 
@@ -1272,19 +1276,66 @@ def listener_ready(proc, carrier_port):
     return False
 
 
+class TimedProbe:
+    def __init__(self, sock):
+        self.socket = sock
+        self.end = time.monotonic() + 40
+
+    def set_timeout(self):
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Transport measurement exceeded 40 seconds.")
+        self.socket.settimeout(min(8, left))
+
+    def recv(self, size):
+        self.set_timeout()
+        return self.socket.recv(size)
+
+    def sendall(self, data):
+        self.set_timeout()
+        self.socket.sendall(data)
+
+
+def serve_probe(listener, block, stopped):
+    listener.settimeout(.25)
+    while not stopped.is_set():
+        try:
+            data, _ = listener.accept()
+        except socket.timeout:
+            continue
+        with data:
+            try:
+                probe_responder(TimedProbe(data), block)
+            except (OSError, ValueError):
+                pass
+        return
+
+
 def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
     ctrl.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
     block = hashlib.shake_256(b"TJ tester data"+key).digest(TEST_BYTES)
+    results = {}
+    try:
+        run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
+    except (OSError, ValueError) as exc:
+        tester_results(results)
+        print(f"Test session interrupted: {exc}", flush=True)
+        return
+    tester_results(results)
+
+
+def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results):
     if iran:
-        send_frame(ctrl,{"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
+        send_frame(ctrl,{"snapshots":True,"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
         print(tone("Measuring the direct connection...", "accent"), flush=True)
-        results = {"direct":probe_measure(ctrl,block)}
+        results["direct"] = probe_measure(ctrl,block)
     else:
         info = read_frame(ctrl)
         carrier_port = port(info["port"])
         (folder/"ca.pem").write_text(info["cert"])
         print(tone("Measuring the direct connection...", "accent"), flush=True)
         probe_responder(ctrl,block)
+    ctrl.settimeout(90)  # Covers registration, a bounded measurement and cleanup.
     for i,carrier in enumerate(PROTOCOLS,1):
         print(tone(f"[{i}/{len(PROTOCOLS)}]", "accent"), f"Testing {carrier}", flush=True)
         with test_listener("127.0.0.1") as local:
@@ -1315,22 +1366,19 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
                                 check(time.monotonic()<deadline,"Forward port did not open within 24 seconds.")
                                 time.sleep(.15)
                         with data:
-                            data.settimeout(8)
-                            results[carrier] = probe_measure(data,block)
+                            results[carrier] = probe_measure(TimedProbe(data),block)
                     except (OSError,ValueError) as exc:
                         results[carrier] = {"error":str(exc)}
                     send_frame(ctrl,"done")
                 else:
-                    ready,_,_ = select.select([ctrl,local],[],[],25)
-                    if local in ready:
-                        data,_ = local.accept()
-                        with data:
-                            data.settimeout(8)
-                            try:
-                                probe_responder(data,block)
-                            except (OSError,ValueError):
-                                pass
-                    check(read_frame(ctrl)=="done","Test session lost sync.")
+                    stopped = threading.Event()
+                    worker = threading.Thread(target=serve_probe, args=(local, block, stopped))
+                    worker.start()
+                    try:
+                        check(read_frame(ctrl)=="done", "Test session lost sync.")
+                    finally:
+                        stopped.set()
+                        worker.join()
             if iran:
                 peer = read_frame(ctrl)
                 check(peer == "closed" or isinstance(peer, dict), "Peer cleanup failed.")
@@ -1339,13 +1387,17 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
                                          ("Outside", peer.get("error") if isinstance(peer, dict) else "")):
                         if reason:
                             results[carrier]["error"] += f"  {side}: {reason}"
+                if isinstance(peer, dict) and peer.get("snapshots"):
+                    send_frame(ctrl, results)
             else:
-                send_frame(ctrl, {"error": probe_error(folder)} if info.get("diagnostics") else "closed")
+                reply = {"error": probe_error(folder), "snapshots": True}
+                send_frame(ctrl, reply if info.get("diagnostics") else "closed")
+                if info.get("snapshots"):
+                    results.update(read_frame(ctrl))
     if iran:
         send_frame(ctrl,results)
     else:
-        results = read_frame(ctrl)
-    tester_results(results)
+        results.update(read_frame(ctrl))
 
 
 def route_hops(addr):
