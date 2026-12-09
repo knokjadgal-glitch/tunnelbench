@@ -21,10 +21,11 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -321,10 +322,15 @@ async def wss_service(engine, config_path, public, inner):
         backend = None
         tasks = []
         try:
-            upstream, backend = await asyncio.open_connection("127.0.0.1",inner)
+            peer = outbound.get_extra_info("socket")
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+            peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
+            peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
+            upstream, backend = await asyncio.wait_for(asyncio.open_connection("127.0.0.1",inner), 8)
             tasks = [asyncio.create_task(pump(client,backend)),asyncio.create_task(pump(upstream,outbound))]
             await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
-        except OSError:
+        except (OSError, asyncio.TimeoutError):
             pass
         finally:
             for task in tasks:
@@ -334,7 +340,7 @@ async def wss_service(engine, config_path, public, inner):
                 backend.close()
             outbound.close()
 
-    server = await asyncio.start_server(accept,"0.0.0.0",public,ssl=tls,ssl_handshake_timeout=8)
+    server = await asyncio.start_server(accept,"0.0.0.0",public,ssl=tls,ssl_handshake_timeout=8,backlog=512)
     async with server:
         child = await asyncio.create_subprocess_exec(engine,"-c",config_path)
         try:
@@ -407,12 +413,16 @@ def listeners(spec):
     return result
 
 
-def check_ports(spec):
+def check_ports(spec, previous=None, active=False):
     wanted = listeners(spec)
     for n in instances():
+        if previous and n == previous["name"]:
+            continue
         meta = json.loads((ROOT/n/"instance.json").read_text())
         if meta["role"]=="iran":
             check(not wanted.intersection(listeners(meta["spec"])),"Port conflict with TJ tunnel "+n)
+    if active and previous:
+        wanted -= listeners(previous)
     for kind,n in wanted:
         with socket.socket(type=socket.SOCK_STREAM if kind=="tcp" else socket.SOCK_DGRAM) as s:
             try:
@@ -493,14 +503,155 @@ def name_for_display(spec, role):
     return f"{role}-{spec['port']}"
 
 
-def choose():
+def edit_tunnel(name):
+    folder = ROOT/name
+    meta_path = folder/"instance.json"
+    original = meta_path.read_bytes()
+    meta = json.loads(original)
+    role = meta["role"]
+    old = meta["spec"]
+    spec = connection(old)
+    title = meta.get("label", name)
+    mapping = ",".join(f"{p}:{r}:{l}" for p,r,l in spec["rules"])
+    page("Manage tunnel / " + title)
+    print(f"{role}   {spec['host']}:{spec['port']}   {spec['carrier']}\nForwards: {mapping}\n")
+    print("  1  Edit local name\n  2  Edit connection and forwards")
+    if role == "outside":
+        print("  3  Apply updated pairing code from Iran")
+    else:
+        print("  3  Show current pairing code")
+    print("  0  Back")
+    action = number(input("Select: "))
+    if action == "0":
+        return
+    check(action in ("1","2","3"), "Choose a listed option.")
+    if action == "1":
+        label = field("Local name", "New label (Enter for automatic): ")
+        label = "".join(c for c in label if c.isprintable() or c == "\u200c")
+        with locked():
+            check(meta_path.read_bytes() == original, "Settings changed. Reopen this tunnel.")
+            meta["label"] = label or name_for_display(spec,role)
+            atomic_write(meta_path,json.dumps(meta,ensure_ascii=False).encode(),0o600)
+        print("Local name saved.")
+        return
+    if action == "3" and role == "iran":
+        print((folder/"pairing").read_text())
+        return
+    cert = None
+    password = ""
+    if action == "3":
+        code = field("Sync from Iran", "Paste setup code: ", hidden=True)
+        if code.startswith("TJ1."):
+            spec, new_key, cert = unpack(code)
+        else:
+            ctrl = field("Sync from Iran", "New tunnel port: ", port)
+            password = field("Sync from Iran", "Tunnel password: ", nonempty, hidden=True)
+            spec, new_key, cert = join_details(code,ctrl,password)
+        spec["name"] = name
+    else:
+        new_key = None
+        for key, prompt, convert in (("host","Iran address",host),("port","Tunnel port",port),
+                                     ("carrier","Transport",transport),("rules","Forward ports",forwards)):
+            current = mapping if key == "rules" else spec[key]
+            hint = ", ".join(PROTOCOLS) if key == "carrier" else ""
+            spec[key] = field("Edit / " + prompt,f"{prompt} [{current}]: ",
+                              lambda v: convert(v) if v else spec[key],hint)
+        if role == "iran":
+            password = field("Edit / Password","New password (Enter to keep): ",hidden=True)
+    spec = connection(spec)
+    page("Review changes")
+    print(f"{spec['host']}:{spec['port']} via {spec['carrier']}\nForward ports: {spec['rules']}")
+    if input("Apply settings to this instance? [y/N]: ").lower() != "y":
+        return
+    svc = unit_name(name)
+    with locked(), tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        check(meta_path.read_bytes() == original, "Settings changed. Reopen this tunnel.")
+        stage = Path(temp)
+        runtime = folder/"config.toml"
+        match = re.search(r'^auth\.token = "([0-9a-f]{64})"$',runtime.read_text(),re.M)
+        check(match, "Could not read the current tunnel token.")
+        key = new_key or match[1]
+        active = subprocess.run(["systemctl","is-active","--quiet",svc]).returncode == 0
+        if role == "iran":
+            if spec["carrier"] == "wss":
+                occupied = {spec["port"], *(r for _,r,_ in spec["rules"])}
+                inner = old.get("inner")
+                while inner is None or inner in occupied:
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1",0))
+                        inner = sock.getsockname()[1]
+                spec["inner"] = inner
+                shutil.copyfile(__file__,stage/"relay.py")
+            check_ports(spec,old,active)
+            for filename in ("server.pem","server.key"):
+                shutil.copyfile(folder/filename,stage/filename)
+            cert = (stage/"server.pem").read_text()
+            previous = (folder/"pairing").read_text()
+            if password:
+                salt = secrets.token_bytes(16)
+                key = password_key(password,salt)
+            elif previous.startswith("TJ2."):
+                raw = base64.urlsafe_b64decode(previous[4:])[32:]
+                salt = bytes.fromhex(json.loads(raw)[2])
+            else:
+                salt = None
+            code = password_pairing(spec,key,cert,salt) if salt else pairing(spec,key,cert)
+            (stage/"pairing").write_text(code)
+        else:
+            (stage/"ca.pem").write_text(cert or (folder/"ca.pem").read_text())
+        (stage/"config.toml").write_text(config(spec,role,key))
+        meta["spec"] = spec
+        (stage/"instance.json").write_text(json.dumps(meta,ensure_ascii=False))
+        run(BIN/("frps" if role=="iran" else "frpc"),"verify","-c","config.toml",cwd=stage)
+        service_file = stage/svc
+        service_file.write_text(unit(spec,role))
+        verify_service(service_file)
+        saved = {}
+        restarted = False
+        try:
+            for src in stage.iterdir():
+                dest = UNITS/svc if src == service_file else folder/src.name
+                before = dest.read_bytes() if dest.exists() else None
+                data = src.read_bytes()
+                if before != data:
+                    saved[dest] = before
+                    atomic_write(dest,data,0o644 if src == service_file else 0o600)
+            if UNITS/svc in saved:
+                run("systemctl","daemon-reload")
+            if active and saved:
+                restarted = True
+                run("systemctl","restart",svc)
+                time.sleep(1)
+                run("systemctl","is-active","--quiet",svc)
+        except BaseException:
+            for dest,before in saved.items():
+                if before is None:
+                    dest.unlink(missing_ok=True)
+                else:
+                    atomic_write(dest,before,0o644 if dest == UNITS/svc else 0o600)
+            if UNITS/svc in saved:
+                run("systemctl","daemon-reload")
+            if restarted:
+                run("systemctl","restart",svc)
+            raise
+    print("Settings saved.")
+    if role == "iran":
+        print("On the outside server choose Manage tunnels > Apply updated pairing code from Iran.")
+        print("Private setup code:\n" + code)
+
+
+def choose(allow_back=False):
     names = instances()
     check(names,"No TJ tunnels on this server yet.")
     for i,name in enumerate(names,1):
         m=json.loads((ROOT/name/"instance.json").read_text())
         state=subprocess.run(["systemctl","is-active",unit_name(name)],capture_output=True,text=True).stdout.strip()
         print(f"  {i}. {m.get('label',name):<24} {m['role']:<8} {m['spec']['carrier']:<12} {state}")
-    i=int(input("Instance number: "))
+    if allow_back:
+        print("  0  Back")
+    i=int(number(input("Instance number: ")))
+    if allow_back and i == 0:
+        return None
     check(1<=i<=len(names),"Unknown instance.")
     return names[i-1]
 
@@ -621,7 +772,7 @@ def menu():
     os.umask(0o077)
     while True:
         page("Main menu")
-        print("  1  Create tunnel\n  2  Import legacy TJ1 pairing code\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n  0  Exit")
+        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n  0  Exit")
         option=number(input("Select: "))
         try:
             if option=="0":
@@ -635,6 +786,14 @@ def menu():
                 pause()
                 continue
             if option=="2":
+                page("Manage tunnels")
+                name = choose(allow_back=True)
+                if name is None:
+                    continue
+                edit_tunnel(name)
+                pause()
+                continue
+            if option=="11":
                 spec,key,cert=unpack(field("Import legacy code", "Paste private pairing code (hidden): ", hidden=True).strip())
                 page("Confirm legacy tunnel")
                 print("Destination:",spec["host"],spec["port"],"via",spec["carrier"])
