@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import secrets
 import shutil
 import socket
@@ -25,7 +26,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -810,17 +811,132 @@ def update_manager():
     os.execv(sys.executable,[sys.executable,str(target)])
 
 
+def byte_size(value):
+    if value is None:
+        return "n/a"
+    for suffix in ("B","KiB","MiB","GiB","TiB"):
+        if value < 1024 or suffix == "TiB":
+            return f"{value:.1f} {suffix}"
+        value /= 1024
+
+
+def server_sample():
+    cpu = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        fields = line.split()
+        if not fields or not re.fullmatch(r"cpu\d*",fields[0]):
+            continue
+        ticks = list(map(int,fields[1:9]))
+        cpu[fields[0]] = (sum(ticks),ticks[3],ticks[4],ticks[7])
+    net = {}
+    for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+        name, counters = line.rsplit(":",1)
+        fields = counters.split()
+        if name.strip() != "lo":
+            net[name.strip()] = (int(fields[0]),int(fields[8]))
+    tunnels = {}
+    names = instances()
+    if names:
+        units = {unit_name(n):n for n in names}
+        props = "Id,ActiveState,SubState,CPUUsageNSec,MemoryCurrent,TasksCurrent,NRestarts,InvocationID"
+        try:
+            output = subprocess.run(["systemctl","show",*units,"--property="+props],
+                                    text=True,capture_output=True,timeout=4).stdout
+        except (OSError,subprocess.TimeoutExpired):
+            output = ""
+        for block in output.strip().split("\n\n"):
+            values = dict(line.split("=",1) for line in block.splitlines() if "=" in line)
+            if values.get("Id") in units:
+                tunnels[units[values["Id"]]] = values
+        for n in names:
+            tunnels.setdefault(n,{})
+    return time.monotonic(),cpu,net,tunnels
+
+
+def server_dashboard():
+    previous = server_sample()
+    while True:
+        time.sleep(0.6)
+        current = server_sample()
+        elapsed = current[0]-previous[0]
+        page("Server status")
+        uptime = int(float(Path("/proc/uptime").read_text().split()[0]))
+        print(f"{socket.gethostname()}   Linux {platform.release()}   {time.strftime('%H:%M:%S %Z')}")
+        print(f"Uptime {uptime//86400}d {uptime//3600%24}h {uptime//60%60}m")
+        print("\nCPU")
+        rows = []
+        for name, ticks in current[1].items():
+            old = previous[1].get(name)
+            if old is None:
+                continue
+            total,idle,wait,steal = (a-b for a,b in zip(ticks,old))
+            if total <= 0 or min(idle,wait,steal)<0:
+                continue
+            busy = max(0,100*(total-idle-wait)/total)
+            if name == "cpu":
+                print(f"Busy {busy:.1f}%   I/O wait {100*wait/total:.1f}%   Steal {100*steal/total:.1f}%")
+            else:
+                rows.append((busy,name))
+        print("Load (1/5/15 min) " + " / ".join(f"{n:.2f}" for n in os.getloadavg()))
+        if rows:
+            top = sorted(rows,reverse=True)[:4]
+            print(f"{len(current[1])-1} logical CPUs   Busiest: " + "   ".join(f"{n} {v:.0f}%" for v,n in top))
+        mem = {k:int(v)*1024 for k,v in re.findall(r"^(\w+):\s+(\d+) kB",Path("/proc/meminfo").read_text(),re.M)}
+        print("\nMEMORY")
+        for label,total,free in (("RAM","MemTotal","MemAvailable"),("Swap","SwapTotal","SwapFree")):
+            cap,avail = mem.get(total),mem.get(free)
+            if cap and avail is not None:
+                print(f"{label}  {byte_size(cap-avail)} / {byte_size(cap)} ({100*(cap-avail)/cap:.1f}%)   available {byte_size(avail)}")
+            else:
+                print(label + ("  disabled" if cap == 0 else "  n/a"))
+        disk = shutil.disk_usage("/")
+        print(f"\nROOT DISK (/)   Used {byte_size(disk.used)} / {byte_size(disk.total)}   Free {byte_size(disk.free)}")
+        print("\nNETWORK   receive / transmit")
+        if not current[2]:
+            print("No non-loopback interfaces visible.")
+        for name,(rx,tx) in sorted(current[2].items()):
+            old = previous[2].get(name)
+            rates = "sampling"
+            if old and rx>=old[0] and tx>=old[1]:
+                rates = f"{(rx-old[0])*8/elapsed/1e6:.2f} / {(tx-old[1])*8/elapsed/1e6:.2f} Mbit/s"
+            print(f"{name}   {rates}   totals {byte_size(rx)} / {byte_size(tx)}")
+        print("\nTUNNELS   CPU 100% = one core")
+        if not current[3]:
+            print("No local TJ tunnels.")
+        for name,status in current[3].items():
+            try:
+                label = json.loads((ROOT/name/"instance.json").read_text()).get("label",name)
+            except (OSError,ValueError):
+                label = name
+            old = previous[3].get(name,{})
+            cpu = "n/a"
+            ns = status.get("CPUUsageNSec","")
+            prior = old.get("CPUUsageNSec","")
+            if status.get("InvocationID") and status["InvocationID"] == old.get("InvocationID") and ns.isdigit() and prior.isdigit() and int(ns)>=int(prior):
+                cpu = f"{(int(ns)-int(prior))/1e7/elapsed:.1f}%"
+            ram = status.get("MemoryCurrent","")
+            print(f"{label}   {status.get('ActiveState','unknown')}/{status.get('SubState','unknown')}   CPU {cpu}   RAM {byte_size(int(ram) if ram.isdigit() else None)}   Tasks {status.get('TasksCurrent','n/a')}   Restarts {status.get('NRestarts','n/a')}")
+        if not sys.stdin.isatty():
+            return
+        print("\nLive view   Enter: main menu   d + Enter: tunnel details",flush=True)
+        if select.select([sys.stdin],[],[],1.4)[0]:
+            return sys.stdin.readline().strip().lower() == "d"
+        previous = current
+
+
 def menu():
     check(os.geteuid()==0,"Run this manager with sudo.")
     check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
     os.umask(0o077)
     while True:
         page("Main menu")
-        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Status and resources\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n  0  Exit")
+        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Live server status\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n  0  Exit")
         option=number(input("Select: "))
         try:
             if option=="0":
                 return
+            if option=="3" and not server_dashboard():
+                continue
             if option=="10":
                 update_manager()
                 pause()
