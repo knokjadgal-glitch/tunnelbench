@@ -27,11 +27,11 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.9.0"
-VERSION = "0.71.1"
+APP_VERSION = "2.0.0"
+VERSION = "0.72.0"
 DIGESTS = {
-    "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
-    "arm64": "8edf590b0c396fa42f9c147121a76af83cfc2002b08f5aef0ea1008c43482019",
+    "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
+    "arm64": "02180b857480302fd934e9ddbd50fe2f73229f99062f88756abc6de9df5e95cf",
 }
 ROOT = Path("/etc/tj-tunnel")
 BIN = Path("/opt/tj-tunnel") / VERSION
@@ -90,7 +90,7 @@ def connection(spec):
     parsed = rules(",".join(f"{p}:{r}:{l}" for p,r,l in spec["rules"]))
     check(all(r != control for _, r, _ in parsed), "Choose a control port separate from all forwarded ports.")
     result = dict(name=name, host=host(spec["host"]), carrier=carrier, port=control, rules=parsed)
-    if carrier == "tcp" and spec.get("tcp_profile","bulk") == "shared":
+    if carrier == "tcp":
         result["tcp_profile"] = "shared"
     return result
 
@@ -120,7 +120,7 @@ def config(spec, role, token):
         common = common.replace('log.level = "info"', 'log.level = "warn"')
     if c in ("tcp","websocket","wss"):
         pool = min(4, pool)
-        if c == "tcp" and spec.get("tcp_profile") == "shared":
+        if c == "tcp":
             pool = 1
         else:
             common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
@@ -605,13 +605,11 @@ def edit_tunnel(name):
         print("  3  Show current pairing code")
     print("  4  Edit transport\n  5  Edit forward ports\n  6  Edit Iran address")
     print("  7  Edit password" if role == "iran" else "  7  Apply password changed on Iran")
-    if role == "iran" and spec["carrier"] == "tcp":
-        print(f"  8  TCP profile (current: {spec.get('tcp_profile','bulk')})")
     print("  9  Delete tunnel\n  0  Back")
     action = number(input("Select: "))
     if action == "0":
         return
-    check(action in ("1","2","3","4","5","6","7","8","9"), "Choose a listed option.")
+    check(action in ("1","2","3","4","5","6","7","9"), "Choose a listed option.")
     if action == "9":
         remove_tunnel(name,title)
         return
@@ -642,12 +640,7 @@ def edit_tunnel(name):
         spec["name"] = name
     else:
         new_key = None
-        if action == "8":
-            check(role == "iran" and spec["carrier"] == "tcp", "Choose a TCP tunnel on Iran.")
-            value = field("TCP profile", "Select [1/2]: ", select_role,
-                          "[1] Bulk downloads\n[2] Shared TLS connection for many short requests")
-            spec["tcp_profile"] = "shared" if value == "2" else "bulk"
-        elif action == "7":
+        if action == "7":
             password = field("Edit password", "New tunnel password: ", nonempty, hidden=True)
         else:
             key, prompt, convert = {
@@ -663,8 +656,6 @@ def edit_tunnel(name):
     spec = connection(spec)
     page("Review changes")
     print(f"{spec['host']}:{spec['port']} via {spec['carrier']}\nForward ports: {spec['rules']}")
-    if spec["carrier"] == "tcp":
-        print("TCP profile:",spec.get("tcp_profile","bulk"))
     if input("Apply settings to this instance? [y/N]: ").lower() != "y":
         return
     svc = unit_name(name)
@@ -797,7 +788,7 @@ def sync_runtime():
         if spec["carrier"] in ("tcp","websocket","wss"):
             cfg = folder/"config.toml"
             before = cfg.read_bytes()
-            shared = spec["carrier"] == "tcp" and spec.get("tcp_profile") == "shared"
+            shared = spec["carrier"] == "tcp"
             mux = b"true" if shared else b"false"
             after = re.sub(rb"(?m)^transport\.tcpMux = (true|false)$", b"transport.tcpMux = " + mux, before)
             if spec["carrier"] == "tcp":
