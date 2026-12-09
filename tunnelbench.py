@@ -30,7 +30,7 @@ import threading
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -40,13 +40,19 @@ ROOT = Path("/etc/tj-tunnel")
 BIN = Path("/opt/tj-tunnel") / VERSION
 UNITS = Path("/etc/systemd/system")
 BASE_PROTOCOLS = ("tcp", "websocket", "wss", "quic", "kcp")
-VARIANTS = {"ws-mux": "websocket", "wss-mux": "wss", "tcp-separate": "tcp"}
-PROTOCOLS = ("tcp", "websocket", "ws-mux", "tcp-separate", "wss", "wss-mux", "quic", "kcp")
+VARIANTS = {"ws-mux": "websocket", "wss-mux": "wss", "tcp-separate": "tcp", "http-connect": "tcp", "socks5": "tcp"}
+PROTOCOLS = ("tcp", "websocket", "ws-mux", "http-connect", "socks5", "tcp-separate", "wss", "wss-mux", "quic", "kcp")
 
 
 def wire_protocol(carrier):
     return VARIANTS.get(carrier, carrier)
 LOG = 'log.to = "console"\nlog.level = "info"\nlog.disablePrintColor = true\n'
+
+
+def relay_mode(carrier):
+    if carrier in ("http-connect", "socks5"):
+        return carrier
+    return "wss" if wire_protocol(carrier) == "wss" else None
 
 
 def check(ok, msg):
@@ -140,14 +146,22 @@ def config(spec, role, token):
         if c in ("quic", "kcp"):
             common += f'{c}BindPort = {spec["port"]}\n'
         force_tls = "true"
-        if c=="wss":
+        if relay_mode(carrier):
             common = common.replace('bindAddr = "0.0.0.0"', 'bindAddr = "127.0.0.1"').replace(f'bindPort = {spec["port"]}', f'bindPort = {spec["inner"]}')
             common += 'proxyBindAddr = "0.0.0.0"\n'
-            force_tls = "false"  # Outer TLS terminates before the loopback WebSocket listener.
+            if c == "wss":
+                force_tls = "false"  # Outer TLS terminates before the loopback WebSocket listener.
         return common + (f'transport.tls.force = {force_tls}\ntransport.tls.certFile = "server.pem"\n'
                          f'transport.tls.keyFile = "server.key"\ntransport.maxPoolCount = {32 if c == "tcp" else 16}\nallowPorts = [' +
                          ", ".join("{ single = %d }" % n for n in ports) + "]\n")
-    common += f'serverAddr = {json.dumps(spec["host"])}\nserverPort = {spec["port"]}\nloginFailExit = false\ntransport.protocol = "{c}"\ntransport.poolCount = {pool}\n'
+    address = spec["host"]
+    if carrier in ("http-connect", "socks5"):
+        scheme = "http" if carrier == "http-connect" else "socks5"
+        authority = f"[{address}]" if ":" in address else address
+        proxy = f"{scheme}://{authority}:{spec['port']}"
+        common += f'transport.proxyURL = {json.dumps(proxy)}\n'
+        address = "127.0.0.1"  # Fixed target inside our listener, never dialled remotely.
+    common += f'serverAddr = {json.dumps(address)}\nserverPort = {spec["port"]}\nloginFailExit = false\ntransport.protocol = "{c}"\ntransport.poolCount = {pool}\n'
     common += 'transport.tls.enable = true\ntransport.tls.trustedCaFile = "ca.pem"\ntransport.tls.serverName = "tj-tunnel.local"\n'
     for kind, remote, local in spec["rules"]:
         common += f'\n[[proxies]]\nname = "{spec["name"]}-{kind}-{remote}"\ntype = "{kind}"\nlocalIP = "127.0.0.1"\nlocalPort = {local}\nremotePort = {remote}\n'
@@ -384,11 +398,31 @@ def install_engine():
     BIN.parent.chmod(0o755)
 
 
-async def wss_service(engine, config_path, public, inner):
-    """Terminate outer TLS before FRP's WebSocket dispatcher."""
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain("server.pem","server.key")
+async def relay_handshake(mode, reader, writer, port_number):
+    if mode == "http-connect":
+        headers = await reader.readuntil(b"\r\n\r\n")
+        target = f"CONNECT 127.0.0.1:{port_number} HTTP/1.".encode()
+        check(headers.split(b"\r\n", 1)[0] in (target+b"0", target+b"1"), "Unsupported CONNECT target")
+        return b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    greeting = await reader.readexactly(2)
+    check(greeting[0] == 5 and greeting[1] > 0, "Invalid SOCKS greeting")
+    methods = await reader.readexactly(greeting[1])
+    check(0 in methods, "Unsupported SOCKS method")
+    writer.write(b"\x05\x00")
+    await writer.drain()
+    request = await reader.readexactly(4)
+    check(request == b"\x05\x01\x00\x01", "Unsupported SOCKS request")
+    target = await reader.readexactly(6)
+    check(target == socket.inet_aton("127.0.0.1") + port_number.to_bytes(2, "big"), "Unsupported SOCKS target")
+    return b"\x05\x00\x00\x01" + bytes(6)
+
+
+async def wss_service(engine, config_path, public, inner, mode="wss"):
+    tls = None
+    if mode == "wss":
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain("server.pem","server.key")
 
     async def pump(reader, writer):
         while True:
@@ -407,10 +441,16 @@ async def wss_service(engine, config_path, public, inner):
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
+            reply = None
+            if mode != "wss":
+                reply = await asyncio.wait_for(relay_handshake(mode, client, outbound, public), 8)
             upstream, backend = await asyncio.wait_for(asyncio.open_connection("127.0.0.1",inner), 8)
+            if reply:
+                outbound.write(reply)
+                await outbound.drain()
             tasks = [asyncio.create_task(pump(client,backend)),asyncio.create_task(pump(upstream,outbound))]
             await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError):
             pass
         finally:
             for task in tasks:
@@ -420,7 +460,7 @@ async def wss_service(engine, config_path, public, inner):
                 backend.close()
             outbound.close()
 
-    server = await asyncio.start_server(accept,"0.0.0.0",public,ssl=tls,ssl_handshake_timeout=8,backlog=512)
+    server = await asyncio.start_server(accept,"0.0.0.0",public,ssl=tls,ssl_handshake_timeout=8 if tls else None,limit=16384,backlog=512)
     async with server:
         child = await asyncio.create_subprocess_exec(engine,"-c",config_path)
         try:
@@ -441,9 +481,9 @@ def unit(spec, role):
     binary = "frps" if role=="iran" else "frpc"
     credential_dir = Path("/run/credentials") / unit_name(spec["name"])
     command = f"{BIN/binary} -c {credential_dir}/config.toml"
-    if role=="iran" and wire_protocol(spec["carrier"]) == "wss":
+    if role=="iran" and relay_mode(spec["carrier"]):
         credentials.append("relay.py")
-        command = f'/usr/bin/python3 {credential_dir}/relay.py --wss {BIN/binary} {credential_dir}/config.toml {spec["port"]} {spec["inner"]}'
+        command = f'/usr/bin/python3 {credential_dir}/relay.py --{relay_mode(spec["carrier"])} {BIN/binary} {credential_dir}/config.toml {spec["port"]} {spec["inner"]}'
     lines = "".join(f"LoadCredential={x}:{directory/x}\n" for x in credentials)
     _, files = resources()
     return f"""[Unit]
@@ -580,7 +620,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
     with locked():
         check(not dest.exists() and not target.exists(),"That instance name already exists.")
         if role=="iran":
-            if wire_protocol(spec["carrier"]) == "wss":
+            if relay_mode(spec["carrier"]):
                 with socket.socket() as sock:
                     sock.bind(("127.0.0.1",0))
                     spec["inner"]=sock.getsockname()[1]
@@ -591,7 +631,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
             stage = Path(temp)/"instance"
             stage.mkdir(mode=0o700)
             if role=="iran":
-                if wire_protocol(spec["carrier"]) == "wss":
+                if relay_mode(spec["carrier"]):
                     shutil.copyfile(__file__,stage/"relay.py")
                 cert = certificate(stage)
                 (stage/"pairing").write_text(password_pairing(spec,token,cert,salt))
@@ -734,7 +774,7 @@ def edit_tunnel(name):
         key = new_key or match[1]
         active = subprocess.run(["systemctl","is-active","--quiet",svc]).returncode == 0
         if role == "iran":
-            if wire_protocol(spec["carrier"]) == "wss":
+            if relay_mode(spec["carrier"]):
                 occupied = {spec["port"], *(r for _,r,_ in spec["rules"])}
                 inner = old.get("inner")
                 while inner is None or inner in occupied:
@@ -828,7 +868,7 @@ def atomic_write(path, data, mode):
 
 def relay_code(source):
     tree = ast.parse(source)
-    return ast.dump(next(n for n in tree.body if getattr(n, "name", "") == "wss_service"))
+    return [ast.dump(n) for n in tree.body if getattr(n, "name", "") in ("relay_handshake", "wss_service")]
 
 
 def sync_runtime():
@@ -875,7 +915,7 @@ def sync_runtime():
             changes.append((path,before,after))
             services.add(svc)
         relay = folder/"relay.py"
-        if role=="iran" and wire_protocol(spec["carrier"]) == "wss":
+        if role=="iran" and relay_mode(spec["carrier"]):
             old = relay.read_bytes()
             if relay_code(old) != relay_code(source):
                 changes.append((relay,old,source))
@@ -1234,8 +1274,8 @@ def test_engine(folder,spec,role,key):
     path.write_text(content)
     binary = BIN/("frps" if role == "iran" else "frpc")
     cmd = [binary,"-c",path]
-    if role == "iran" and wire_protocol(spec["carrier"]) == "wss":
-        cmd = [sys.executable,Path(__file__).resolve(),"--wss",binary,path,str(spec["port"]),str(spec["inner"])]
+    if role == "iran" and relay_mode(spec["carrier"]):
+        cmd = [sys.executable,Path(__file__).resolve(),"--"+relay_mode(spec["carrier"]),binary,path,str(spec["port"]),str(spec["inner"])]
     env = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy")}
     with (folder/"probe.log").open("wb") as log:
         proc = subprocess.Popen(cmd,cwd=folder,env=env,start_new_session=True,
@@ -1357,7 +1397,7 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
                 public = port(read_frame(ctrl))
             spec = dict(name="tj-test",host=addr,carrier=carrier,port=carrier_port,
                         rules=[["tcp",public,local_port]])
-            if iran and wire_protocol(carrier) == "wss":
+            if iran and relay_mode(carrier):
                 with test_listener("127.0.0.1") as inner:
                     spec["inner"] = inner.getsockname()[1]
             with test_engine(folder,spec,"iran" if iran else "outside",key) as proc:
@@ -1627,8 +1667,8 @@ def menu():
 
 if __name__=="__main__":
     try:
-        if sys.argv[1:2]==["--wss"] and len(sys.argv)==6:
-            sys.exit(asyncio.run(wss_service(sys.argv[2],sys.argv[3],port(sys.argv[4]),port(sys.argv[5]))))
+        if len(sys.argv)==6 and sys.argv[1] in ("--wss", "--http-connect", "--socks5"):
+            sys.exit(asyncio.run(wss_service(sys.argv[2],sys.argv[3],port(sys.argv[4]),port(sys.argv[5]), sys.argv[1][2:])))
         if sys.argv[1:]==["--apply-update"]:
             sync_runtime()
         else:
