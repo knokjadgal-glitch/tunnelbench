@@ -29,7 +29,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -200,14 +200,30 @@ def number(value):
     return value.strip().translate(digits)
 
 
+TONES = {
+    "accent": (109, 36), "muted": (245, 37), "good": (108, 32),
+    "warning": (179, 33), "error": (174, 31),
+}
+
+
+def tone(text, role):
+    term = os.environ.get("TERM", "")
+    if not sys.stdout.isatty() or term == "dumb" or "NO_COLOR" in os.environ:
+        return text
+    soft, basic = TONES[role]
+    code = f"38;5;{soft}" if "256color" in term or os.getenv("COLORTERM") else str(basic)
+    return f"\033[{code}m{text}\033[0m"
+
+
 def page(title):
     if sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
         print("\033[2J\033[H", end="")
-    print(f"TJ TUNNEL  v{APP_VERSION}   /   {title}\n" + "-" * 48, flush=True)
+    print(tone("TJ Tunnel", "accent"), tone(f"v{APP_VERSION}  /", "muted"), title)
+    print(tone("-" * min(48, shutil.get_terminal_size().columns), "muted"), flush=True)
 
 
 def pause():
-    input("\nPress Enter to continue...")
+    input(tone("\nPress Enter to continue", "muted"))
 
 
 def field(title, prompt, convert=str, hint="", hidden=False):
@@ -217,7 +233,7 @@ def field(title, prompt, convert=str, hint="", hidden=False):
         if hint:
             print(hint + "\n")
         if error:
-            print(error)
+            print(tone(error, "error"))
         value = getpass.getpass(prompt) if hidden else input(prompt).strip()
         try:
             return convert(value)
@@ -955,9 +971,8 @@ def meter(label, percent, detail, traffic=False):
     bar = "█"*filled + "░"*(width-filled)
     if not (sys.stdout.encoding or "").lower().startswith("utf"):
         bar = "#"*filled + "-"*(width-filled)
-    if sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ:
-        color = 36 if traffic else 31 if percent>=90 else 33 if percent>=70 else 32
-        bar = f"\033[{color}m{bar}\033[0m"
+    role = "accent" if traffic else "error" if percent >= 90 else "warning" if percent >= 70 else "good"
+    bar = tone(bar, role)
     print(f"{label:<8} {bar}  {detail}")
 
 
@@ -1149,13 +1164,16 @@ def tester_results(results):
     print("\nDIRECT TCP + TLS   " + detail(results["direct"]))
     ranked = [(k,results[k]) for k in PROTOCOLS if "down" in results[k]]
     ranked.sort(key=lambda item:(-min(item[1]["down"],item[1]["up"]),item[1]["rtt"]))
-    print("\nTRANSPORTS   Ranked by slower direction, then lowest RTT")
+    print("\n" + tone("Transport ranking", "accent"))
+    print("Best first by two-way speed, then by latency.")
+    if ranked:
+        print(tone(f"Best in this run: {ranked[0][0]}", "good"))
     for pos,(carrier,row) in enumerate(ranked,1):
         peak = min(ranked[0][1]["down"],ranked[0][1]["up"])
         meter(f"{pos}. {carrier}",100*min(row["up"],row["down"])/peak,detail(row),traffic=True)
     for carrier in PROTOCOLS:
         if carrier not in dict(ranked):
-            print(f"  {carrier:<10} FAILED   {results[carrier]['error']}")
+            print(f"  {carrier:<10} {tone('Failed', 'error')}   {results[carrier]['error']}")
 
 
 @contextlib.contextmanager
@@ -1192,16 +1210,16 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
     block = hashlib.shake_256(b"TJ tester data"+key).digest(TEST_BYTES)
     if iran:
         send_frame(ctrl,{"port":carrier_port,"cert":(folder/"server.pem").read_text()})
-        print("Measuring direct path...",flush=True)
+        print(tone("Measuring the direct connection...", "accent"), flush=True)
         results = {"direct":probe_measure(ctrl,block)}
     else:
         info = read_frame(ctrl)
         carrier_port = port(info["port"])
         (folder/"ca.pem").write_text(info["cert"])
-        print("Measuring direct path...",flush=True)
+        print(tone("Measuring the direct connection...", "accent"), flush=True)
         probe_responder(ctrl,block)
     for i,carrier in enumerate(PROTOCOLS,1):
-        print(f"[{i}/{len(PROTOCOLS)}] Testing {carrier} ...",flush=True)
+        print(tone(f"[{i}/{len(PROTOCOLS)}]", "accent"), f"Testing {carrier}", flush=True)
         with test_listener("127.0.0.1") as local:
             local_port = local.getsockname()[1]
             if iran:
@@ -1294,9 +1312,9 @@ def tester():
                     raise ValueError("No available TCP/UDP test port.")
                 code = base64.b32encode(ctrl_port.to_bytes(2,"big")+secret).decode()
                 page("Tester / Pair outside server")
-                print("One-time code: " + "-".join(code[i:i+4] for i in range(0,len(code),4)))
+                print("One-time code:", tone("-".join(code[i:i+4] for i in range(0,len(code),4)), "accent"))
                 print(f"Allow inbound TCP {ctrl_port} and TCP/UDP {carrier_port} from the outside server.")
-                print("Waiting for 3 minutes. Leave this screen open.",flush=True)
+                print("Keep this screen open. Enter the code on the outside server within 3 minutes.",flush=True)
                 end = time.monotonic()+180
                 while time.monotonic()<end:
                     listener.settimeout(max(.1,end-time.monotonic()))
@@ -1351,8 +1369,15 @@ def menu():
         page("Main menu")
         if shortcut_notice:
             print(shortcut_notice)
-        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Live server status\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n 12  Tester\n  0  Exit")
-        option=number(input("Select: "))
+        items = (
+            "Create a tunnel", "Manage tunnels", "Live server status", "View logs",
+            "Restart a tunnel", "Stop and disable", "Start and enable", "Show pairing code",
+            "Remove a tunnel", "Update TJ Tunnel", "Import a legacy TJ1 code", "Tester",
+        )
+        for index, label in enumerate(items, 1):
+            print(tone(f"{index:>3}", "accent"), " ", label)
+        print(tone("  0", "muted"), " ", "Exit")
+        option = number(input("\nChoose an option: "))
         try:
             if option=="0":
                 return
@@ -1414,7 +1439,7 @@ def menu():
                     cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
                     run("systemctl",*cmd,svc)
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as err:
-            print("Error:",err)
+            print(tone(f"Error: {err}", "error"))
         pause()
 
 
