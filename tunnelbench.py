@@ -29,7 +29,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -1226,26 +1226,57 @@ def test_engine(folder,spec,role,key):
     if role == "iran" and spec["carrier"] == "wss":
         cmd = [sys.executable,Path(__file__).resolve(),"--wss",binary,path,str(spec["port"]),str(spec["inner"])]
     env = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy")}
-    proc = subprocess.Popen(cmd,cwd=folder,env=env,start_new_session=True,
-                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    try:
-        yield proc
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid,signal.SIGTERM)
+    with (folder/"probe.log").open("wb") as log:
+        proc = subprocess.Popen(cmd,cwd=folder,env=env,start_new_session=True,
+                                stdout=log,stderr=subprocess.STDOUT)
         try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
+            yield proc
+        finally:
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid,signal.SIGKILL)
-            proc.wait()
+                os.killpg(proc.pid,signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid,signal.SIGKILL)
+                proc.wait()
+
+
+def probe_error(folder):
+    # Return a bounded classification, rather than forwarding raw engine logs.
+    with (folder / "probe.log").open("rb") as log:
+        log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+        tail = log.read().lower()
+    for needle, message in (
+        (b"address already in use", "port already in use"),
+        (b"connection refused", "connection refused"),
+        (b"x509", "certificate validation failed"),
+        (b"token", "engine reported an authentication issue"),
+        (b"i/o timeout", "connection timed out"),
+        (b"connection reset", "connection reset"),
+        (b"eof", "peer closed the connection"),
+    ):
+        if needle in tail:
+            return message
+    return ""
+
+
+def listener_ready(proc, carrier_port):
+    deadline = time.monotonic() + 5
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", carrier_port), timeout=.25):
+                return True
+        except OSError:
+            time.sleep(.1)
+    return False
 
 
 def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
     ctrl.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
     block = hashlib.shake_256(b"TJ tester data"+key).digest(TEST_BYTES)
     if iran:
-        send_frame(ctrl,{"port":carrier_port,"cert":(folder/"server.pem").read_text()})
+        send_frame(ctrl,{"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
         print(tone("Measuring the direct connection...", "accent"), flush=True)
         results = {"direct":probe_measure(ctrl,block)}
     else:
@@ -1260,7 +1291,6 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
             local_port = local.getsockname()[1]
             if iran:
                 local.close()
-                send_frame(ctrl,local_port)
                 public = local_port
             else:
                 public = port(read_frame(ctrl))
@@ -1271,15 +1301,18 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
                     spec["inner"] = inner.getsockname()[1]
             with test_engine(folder,spec,"iran" if iran else "outside",key) as proc:
                 if iran:
-                    deadline = time.monotonic()+14
+                    ready = listener_ready(proc, carrier_port)
+                    send_frame(ctrl, public)
+                    deadline = time.monotonic()+24
                     try:
+                        check(ready, "Iran engine did not open its test port.")
                         while True:
                             check(proc.poll() is None,"Test listener failed to start.")
                             try:
                                 data = socket.create_connection(("127.0.0.1",public),timeout=1)
                                 break
                             except OSError:
-                                check(time.monotonic()<deadline,"No forwarded connection within 14 seconds.")
+                                check(time.monotonic()<deadline,"Forward port did not open within 24 seconds.")
                                 time.sleep(.15)
                         with data:
                             data.settimeout(8)
@@ -1299,9 +1332,15 @@ def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
                                 pass
                     check(read_frame(ctrl)=="done","Test session lost sync.")
             if iran:
-                check(read_frame(ctrl)=="closed","Peer cleanup failed.")
+                peer = read_frame(ctrl)
+                check(peer == "closed" or isinstance(peer, dict), "Peer cleanup failed.")
+                if "error" in results[carrier]:
+                    for side, reason in (("Iran", probe_error(folder)),
+                                         ("Outside", peer.get("error") if isinstance(peer, dict) else "")):
+                        if reason:
+                            results[carrier]["error"] += f"  {side}: {reason}"
             else:
-                send_frame(ctrl,"closed")
+                send_frame(ctrl, {"error": probe_error(folder)} if info.get("diagnostics") else "closed")
     if iran:
         send_frame(ctrl,results)
     else:
