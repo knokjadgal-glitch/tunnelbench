@@ -26,7 +26,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -112,6 +112,7 @@ def config(spec, role, token):
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
     c = spec["carrier"]
     if c == "tcp":
+        pool = min(32, 2 * pool)
         common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
         ports = sorted({r for _,r,_ in spec["rules"]})
@@ -124,7 +125,7 @@ def config(spec, role, token):
             common += 'proxyBindAddr = "0.0.0.0"\n'
             force_tls = "false"  # Outer TLS terminates before the loopback WebSocket listener.
         return common + (f'transport.tls.force = {force_tls}\ntransport.tls.certFile = "server.pem"\n'
-                         'transport.tls.keyFile = "server.key"\ntransport.maxPoolCount = 16\nallowPorts = [' +
+                         f'transport.tls.keyFile = "server.key"\ntransport.maxPoolCount = {32 if c == "tcp" else 16}\nallowPorts = [' +
                          ", ".join("{ single = %d }" % n for n in ports) + "]\n")
     common += f'serverAddr = {json.dumps(spec["host"])}\nserverPort = {spec["port"]}\nloginFailExit = false\ntransport.protocol = "{c}"\ntransport.poolCount = {pool}\n'
     common += 'transport.tls.enable = true\ntransport.tls.trustedCaFile = "ca.pem"\ntransport.tls.serverName = "tj-tunnel.local"\n'
@@ -728,6 +729,12 @@ def sync_runtime():
             cfg = folder/"config.toml"
             before = cfg.read_bytes()
             after = re.sub(rb"(?m)^transport\.tcpMux = true$", b"transport.tcpMux = false", before)
+            if role == "iran":
+                after = after.replace(b"transport.maxPoolCount = 16\n",b"transport.maxPoolCount = 32\n",1)
+            else:
+                size = min(32, 2 * resources()[0])
+                after = re.sub(rb"(?m)^transport\.poolCount = \d+$",
+                               f"transport.poolCount = {size}".encode(),after,count=1)
             if before != after:
                 with tempfile.NamedTemporaryFile(dir=folder, suffix=".toml") as tmp:
                     tmp.write(after)
@@ -820,6 +827,28 @@ def byte_size(value):
         value /= 1024
 
 
+def tcp_details(meta):
+    spec = meta["spec"]
+    print(f"Transport: {spec['carrier']}   Tunnel port: {spec['port']}")
+    if spec["carrier"] not in ("tcp","websocket","wss") or not shutil.which("ss"):
+        return
+    side = "sport" if meta["role"] == "iran" else "dport"
+    result = subprocess.run(["ss","-Htin","state","established",side,"=",f":{port(spec['port'])}"],
+                            capture_output=True,text=True,timeout=5)
+    if result.returncode:
+        print("TCP measurements unavailable.")
+        return
+    rtts = sorted(float(v) for v in re.findall(r"\brtt:([0-9.]+)/",result.stdout))
+    if rtts:
+        middle = len(rtts)//2
+        median = (rtts[middle]+rtts[(len(rtts)-1)//2])/2
+        print(f"Established TCP sockets with RTT: {len(rtts)}   Median RTT: {median:.1f} ms")
+        retries = sum(int(v) for v in re.findall(r"\bretrans:\d+/(\d+)",result.stdout))
+        print(f"Lifetime retransmissions across sampled sockets: {retries}")
+    else:
+        print("No TCP RTT samples for this port.")
+
+
 def server_sample():
     cpu = {}
     for line in Path("/proc/stat").read_text().splitlines():
@@ -853,7 +882,20 @@ def server_sample():
     return time.monotonic(),cpu,net,tunnels
 
 
+def meter(label, percent, detail, traffic=False):
+    width = max(6,min(26,shutil.get_terminal_size().columns-39))
+    filled = round(width*min(100,max(0,percent))/100)
+    bar = "█"*filled + "░"*(width-filled)
+    if not (sys.stdout.encoding or "").lower().startswith("utf"):
+        bar = "#"*filled + "-"*(width-filled)
+    if sys.stdout.isatty() and os.environ.get("TERM") != "dumb" and "NO_COLOR" not in os.environ:
+        color = 36 if traffic else 31 if percent>=90 else 33 if percent>=70 else 32
+        bar = f"\033[{color}m{bar}\033[0m"
+    print(f"{label:<8} {bar}  {detail}")
+
+
 def server_dashboard():
+    peaks = {}
     previous = server_sample()
     while True:
         time.sleep(0.6)
@@ -874,32 +916,42 @@ def server_dashboard():
                 continue
             busy = max(0,100*(total-idle-wait)/total)
             if name == "cpu":
-                print(f"Busy {busy:.1f}%   I/O wait {100*wait/total:.1f}%   Steal {100*steal/total:.1f}%")
+                meter("CPU",busy,f"{busy:.1f}%")
+                print(f"I/O wait {100*wait/total:.1f}%   Steal {100*steal/total:.1f}%")
             else:
                 rows.append((busy,name))
         print("Load (1/5/15 min) " + " / ".join(f"{n:.2f}" for n in os.getloadavg()))
         if rows:
             top = sorted(rows,reverse=True)[:4]
-            print(f"{len(current[1])-1} logical CPUs   Busiest: " + "   ".join(f"{n} {v:.0f}%" for v,n in top))
+            print(f"{len(current[1])-1} logical CPUs   Busiest cores")
+            for v,n in top:
+                meter(n,v,f"{v:.0f}%")
         mem = {k:int(v)*1024 for k,v in re.findall(r"^(\w+):\s+(\d+) kB",Path("/proc/meminfo").read_text(),re.M)}
         print("\nMEMORY")
         for label,total,free in (("RAM","MemTotal","MemAvailable"),("Swap","SwapTotal","SwapFree")):
             cap,avail = mem.get(total),mem.get(free)
             if cap and avail is not None:
-                print(f"{label}  {byte_size(cap-avail)} / {byte_size(cap)} ({100*(cap-avail)/cap:.1f}%)   available {byte_size(avail)}")
+                pct = 100*(cap-avail)/cap
+                meter(label,pct,f"{pct:.1f}%  {byte_size(cap-avail)} / {byte_size(cap)}")
+                print(f"         available {byte_size(avail)}")
             else:
                 print(label + ("  disabled" if cap == 0 else "  n/a"))
         disk = shutil.disk_usage("/")
         print(f"\nROOT DISK (/)   Used {byte_size(disk.used)} / {byte_size(disk.total)}   Free {byte_size(disk.free)}")
-        print("\nNETWORK   receive / transmit")
+        meter("Disk",100*disk.used/disk.total,f"{100*disk.used/disk.total:.1f}%")
+        print("\nNETWORK   RX/TX bars relative to interface peak this session")
         if not current[2]:
             print("No non-loopback interfaces visible.")
         for name,(rx,tx) in sorted(current[2].items()):
             old = previous[2].get(name)
-            rates = "sampling"
+            print(f"{name}   totals {byte_size(rx)} / {byte_size(tx)}")
             if old and rx>=old[0] and tx>=old[1]:
-                rates = f"{(rx-old[0])*8/elapsed/1e6:.2f} / {(tx-old[1])*8/elapsed/1e6:.2f} Mbit/s"
-            print(f"{name}   {rates}   totals {byte_size(rx)} / {byte_size(tx)}")
+                down,up = (rx-old[0])*8/elapsed/1e6,(tx-old[1])*8/elapsed/1e6
+                peak = peaks[name] = max(peaks.get(name,0),down,up)
+                for label,rate in (("RX",down),("TX",up)):
+                    meter(label,100*rate/peak if peak else 0,f"{rate:.2f} Mbit/s",traffic=True)
+            else:
+                print("Sampling...")
         print("\nTUNNELS   CPU 100% = one core")
         if not current[3]:
             print("No local TJ tunnels.")
@@ -970,6 +1022,7 @@ def menu():
             page(local_label)
             svc=unit_name(name)
             if option=="3":
+                tcp_details(metadata)
                 file = ROOT/name
                 cert = file/("server.pem" if (file/"server.pem").exists() else "ca.pem")
                 run("openssl","x509","-noout","-enddate","-in",cert)
@@ -984,7 +1037,7 @@ def menu():
                 with locked():
                     cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
                     run("systemctl",*cmd,svc)
-        except (ValueError,OSError,KeyError,TypeError,subprocess.CalledProcessError) as err:
+        except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as err:
             print("Error:",err)
         pause()
 
