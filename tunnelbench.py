@@ -27,7 +27,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -89,7 +89,10 @@ def connection(spec):
     control = port(spec["port"])
     parsed = rules(",".join(f"{p}:{r}:{l}" for p,r,l in spec["rules"]))
     check(all(r != control for _, r, _ in parsed), "Choose a control port separate from all forwarded ports.")
-    return dict(name=name, host=host(spec["host"]), carrier=carrier, port=control, rules=parsed)
+    result = dict(name=name, host=host(spec["host"]), carrier=carrier, port=control, rules=parsed)
+    if carrier == "tcp" and spec.get("tcp_profile","bulk") == "shared":
+        result["tcp_profile"] = "shared"
+    return result
 
 
 def resources():
@@ -112,9 +115,15 @@ def config(spec, role, token):
     pool, _ = resources()
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
     c = spec["carrier"]
+    if c == "tcp":
+        # FRPS logs each accepted user connection at info level.
+        common = common.replace('log.level = "info"', 'log.level = "warn"')
     if c in ("tcp","websocket","wss"):
         pool = min(4, pool)
-        common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
+        if c == "tcp" and spec.get("tcp_profile") == "shared":
+            pool = 1
+        else:
+            common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
         ports = sorted({r for _,r,_ in spec["rules"]})
         common += f'bindAddr = "0.0.0.0"\nbindPort = {spec["port"]}\n'
@@ -555,7 +564,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
         print(" ".join(f"{n}/{p}" for p,n in sorted(listeners(connection(spec)))))
         print("Private pairing code for the outside server:\n"+(dest/"pairing").read_text())
     else:
-        print("Use Logs to confirm successful login and each proxy registration.")
+        print("Use Live server status for connections and Logs for warnings or errors.")
 
 
 def name_for_display(spec, role):
@@ -596,11 +605,13 @@ def edit_tunnel(name):
         print("  3  Show current pairing code")
     print("  4  Edit transport\n  5  Edit forward ports\n  6  Edit Iran address")
     print("  7  Edit password" if role == "iran" else "  7  Apply password changed on Iran")
+    if role == "iran" and spec["carrier"] == "tcp":
+        print(f"  8  TCP profile (current: {spec.get('tcp_profile','bulk')})")
     print("  9  Delete tunnel\n  0  Back")
     action = number(input("Select: "))
     if action == "0":
         return
-    check(action in ("1","2","3","4","5","6","7","9"), "Choose a listed option.")
+    check(action in ("1","2","3","4","5","6","7","8","9"), "Choose a listed option.")
     if action == "9":
         remove_tunnel(name,title)
         return
@@ -631,7 +642,12 @@ def edit_tunnel(name):
         spec["name"] = name
     else:
         new_key = None
-        if action == "7":
+        if action == "8":
+            check(role == "iran" and spec["carrier"] == "tcp", "Choose a TCP tunnel on Iran.")
+            value = field("TCP profile", "Select [1/2]: ", select_role,
+                          "[1] Bulk downloads\n[2] Shared TLS connection for many short requests")
+            spec["tcp_profile"] = "shared" if value == "2" else "bulk"
+        elif action == "7":
             password = field("Edit password", "New tunnel password: ", nonempty, hidden=True)
         else:
             key, prompt, convert = {
@@ -647,6 +663,8 @@ def edit_tunnel(name):
     spec = connection(spec)
     page("Review changes")
     print(f"{spec['host']}:{spec['port']} via {spec['carrier']}\nForward ports: {spec['rules']}")
+    if spec["carrier"] == "tcp":
+        print("TCP profile:",spec.get("tcp_profile","bulk"))
     if input("Apply settings to this instance? [y/N]: ").lower() != "y":
         return
     svc = unit_name(name)
@@ -779,11 +797,15 @@ def sync_runtime():
         if spec["carrier"] in ("tcp","websocket","wss"):
             cfg = folder/"config.toml"
             before = cfg.read_bytes()
-            after = re.sub(rb"(?m)^transport\.tcpMux = true$", b"transport.tcpMux = false", before)
+            shared = spec["carrier"] == "tcp" and spec.get("tcp_profile") == "shared"
+            mux = b"true" if shared else b"false"
+            after = re.sub(rb"(?m)^transport\.tcpMux = (true|false)$", b"transport.tcpMux = " + mux, before)
+            if spec["carrier"] == "tcp":
+                after = after.replace(b'log.level = "info"\n',b'log.level = "warn"\n',1)
             if role == "iran" and spec["carrier"] == "tcp":
                 after = after.replace(b"transport.maxPoolCount = 16\n",b"transport.maxPoolCount = 32\n",1)
             elif role == "outside":
-                size = min(4, resources()[0])
+                size = 1 if shared else min(4, resources()[0])
                 after = re.sub(rb"(?m)^transport\.poolCount = \d+$",
                                f"transport.poolCount = {size}".encode(),after,count=1)
             if before != after:
@@ -1025,7 +1047,7 @@ def server_dashboard():
                 if not value.isdigit() or int(value) >= 2**64-1:
                     return "n/a"
                 return f"{int(value):,} B"
-            print(f"  Service IP since start: RX {accounted_bytes('IPIngressBytes')}   TX {accounted_bytes('IPEgressBytes')}   Boot: {status.get('UnitFileState','n/a')}")
+            print(f"  All service sockets (includes forwarding), since start: RX {accounted_bytes('IPIngressBytes')}   TX {accounted_bytes('IPEgressBytes')}   Boot: {status.get('UnitFileState','n/a')}")
         if not sys.stdin.isatty():
             return
         print("\nLive view   Enter: main menu   d + Enter: tunnel details",flush=True)
