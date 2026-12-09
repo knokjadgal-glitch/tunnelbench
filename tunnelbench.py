@@ -29,7 +29,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -223,7 +223,44 @@ def page(title):
 
 
 def pause():
-    input(tone("\nPress Enter to continue", "muted"))
+    input(tone("\n0  Back   (or press Enter)", "muted"))
+
+
+class Back(Exception):
+    pass
+
+
+class EditBack(Back):
+    pass
+
+
+def back_input(prompt, hidden=False):
+    print(tone("  0  Back", "muted"))
+    value = getpass.getpass(prompt) if hidden else input(prompt).strip()
+    if number(value) == "0":
+        raise Back
+    return value
+
+
+def form(questions):
+    # Replay only the questions preceding the one the user returned to.
+    answers = []
+    while True:
+        index = 0
+
+        def ask(*args, **kwargs):
+            nonlocal index
+            if index == len(answers):
+                answers.append(field(*args, **kwargs))
+            index += 1
+            return answers[index - 1]
+
+        try:
+            return questions(ask)
+        except Back:
+            if not answers:
+                raise
+            answers.pop()
 
 
 def field(title, prompt, convert=str, hint="", hidden=False):
@@ -234,7 +271,7 @@ def field(title, prompt, convert=str, hint="", hidden=False):
             print(hint + "\n")
         if error:
             print(tone(error, "error"))
-        value = getpass.getpass(prompt) if hidden else input(prompt).strip()
+        value = back_input(prompt, hidden)
         try:
             return convert(value)
         except (ValueError, KeyError, TypeError) as exc:
@@ -271,33 +308,36 @@ def nonempty(value):
     return value
 
 
-def create_wizard():
-    role = field("Create tunnel / Server role", "Select [1/2]: ", select_role,
+def create_questions(ask):
+    role = ask("Create tunnel / Server role", "Select [1/2]: ", select_role,
                  "Which server are you on?\n  [1] Iran\n  [2] Outside Iran")
     label = "Iran" if role == "1" else "Outside Iran"
-    display = field(f"{label} / Name", "Local name [optional]: ",
+    display = ask(f"{label} / Name", "Local name [optional]: ",
                     hint="For this server only. Press Enter to skip.")
     display = "".join(ch for ch in display if ch.isprintable() or ch == "\u200c")
     name = "tj-" + secrets.token_hex(8)
     title = f"{label} / {display}" if display else label
-    ctrl = field(title + " / Port", "Tunnel port [auto]: " if role == "1" else "Tunnel port: ",
+    ctrl = ask(title + " / Port", "Tunnel port [auto]: " if role == "1" else "Tunnel port: ",
                  lambda value: selected_port(value, role == "1"))
-    password = field(title + " / Password", "Tunnel password (hidden): ", nonempty,
+    password = ask(title + " / Password", "Tunnel password (hidden): ", nonempty,
                      hint=f"Tunnel port: {ctrl}", hidden=True)
     if role == "2":
-        code = field(title + " / Pairing", "Paste setup code from Iran: ")
+        code = ask(title + " / Pairing", "Paste setup code from Iran: ")
         spec, key, cert = join_details(code, ctrl, password)
-        page(title + " / Setup")
-        create(dict(spec, name=name), "outside", key, cert, display=display)
-        return
-    maps = field(title + " / Forward ports", "Forward ports: ", forwards,
+        return title, (dict(spec, name=name), "outside", key, cert), dict(display=display)
+    maps = ask(title + " / Forward ports", "Forward ports: ", forwards,
                  "Example: 443,8080 or tcp:443:8443,both:8080:8080")
-    addr = field(title + " / Address", "Public Iran IP or hostname: ", host)
-    carrier = field(title + " / Transport", "Transport [tcp]: ", transport, ", ".join(PROTOCOLS))
+    addr = ask(title + " / Address", "Public Iran IP or hostname: ", host)
+    carrier = ask(title + " / Transport", "Transport [tcp]: ", transport, ", ".join(PROTOCOLS))
     salt = secrets.token_bytes(16)
-    page(title + " / Setup")
     spec = dict(name=name, host=addr, carrier=carrier, port=ctrl, rules=maps)
-    create(spec, "iran", password_key(password, salt), salt=salt, display=display)
+    return title, (spec, "iran", password_key(password, salt)), dict(salt=salt, display=display)
+
+
+def create_wizard():
+    title, args, kwargs = form(create_questions)
+    page(title + " / Setup")
+    create(*args, **kwargs)
 
 
 def install_engine():
@@ -593,7 +633,7 @@ def remove_tunnel(name, label):
     svc = unit_name(name)
     page("Delete tunnel / " + label)
     print(f"This removes {label} ({name}) and its settings on this server.")
-    if input("Type DELETE to confirm: ").strip() != "DELETE":
+    if back_input("Type DELETE to confirm: ").strip() != "DELETE":
         print("Deletion cancelled.")
         return
     with locked():
@@ -626,7 +666,7 @@ def edit_tunnel(name):
     print("  9  Delete tunnel\n  0  Back")
     action = number(input("Select: "))
     if action == "0":
-        return
+        raise EditBack
     check(action in ("1","2","3","4","5","6","7","9"), "Choose a listed option.")
     if action == "9":
         remove_tunnel(name,title)
@@ -674,7 +714,7 @@ def edit_tunnel(name):
     spec = connection(spec)
     page("Review changes")
     print(f"{spec['host']}:{spec['port']} via {spec['carrier']}\nForward ports: {spec['rules']}")
-    if input("Apply settings to this instance? [y/N]: ").lower() != "y":
+    if back_input("Apply settings to this instance? [y/N]: ").lower() != "y":
         return
     svc = unit_name(name)
     with locked(), tempfile.TemporaryDirectory(dir=ROOT) as temp:
@@ -753,18 +793,14 @@ def edit_tunnel(name):
         print("Private setup code:\n" + code)
 
 
-def choose(allow_back=False):
+def choose():
     names = instances()
     check(names,"No TJ tunnels on this server yet.")
     for i,name in enumerate(names,1):
         m=json.loads((ROOT/name/"instance.json").read_text())
         state=subprocess.run(["systemctl","is-active",unit_name(name)],capture_output=True,text=True).stdout.strip()
         print(f"  {i}. {m.get('label',name):<24} {m['role']:<8} {m['spec']['carrier']:<12} {state}")
-    if allow_back:
-        print("  0  Back")
-    i=int(number(input("Instance number: ")))
-    if allow_back and i == 0:
-        return None
+    i=int(number(back_input("Instance number: ")))
     check(1<=i<=len(names),"Unknown instance.")
     return names[i-1]
 
@@ -1058,7 +1094,7 @@ def server_dashboard():
             print(f"  All service sockets (includes forwarding), since start: RX {accounted_bytes('IPIngressBytes')}   TX {accounted_bytes('IPEgressBytes')}   Boot: {status.get('UnitFileState','n/a')}")
         if not sys.stdin.isatty():
             return
-        print("\nLive view   Enter: main menu   d + Enter: tunnel details",flush=True)
+        print("\nLive view   0 + Enter: back   d + Enter: tunnel details",flush=True)
         if select.select([sys.stdin],[],[],1.4)[0]:
             return sys.stdin.readline().strip().lower() == "d"
         previous = current
@@ -1286,8 +1322,30 @@ def route_hops(addr):
         print("Hop trace unavailable or timed out.")
 
 
+def tester_questions(ask):
+    role = ask("Tester / This server","Select [1/2]: ",select_role,"[1] Iran\n[2] Outside Iran")
+    if role == "1":
+        return role, None, None, None
+    addr = ask("Tester / Iran address","Iran IPv4 address: ",lambda v:str(ipaddress.IPv4Address(v)))
+    def decode(value):
+        compact = value.replace("-","").strip().upper()
+        check(re.fullmatch("[A-Z2-7]{16}",compact),"Enter the 16-character pairing code.")
+        raw = base64.b32decode(compact)
+        return port(int.from_bytes(raw[:2],"big")),raw[2:]
+    ctrl_port,secret = ask("Tester / Pair","Code from Iran: ",decode)
+    return role, addr, ctrl_port, secret
+
+
 def tester():
-    role = field("Tester / This server","Select [1/2]: ",select_role,"[1] Iran\n[2] Outside Iran")
+    while True:
+        settings = form(tester_questions)
+        try:
+            return run_tester(*settings)
+        except Back:
+            continue
+
+
+def run_tester(role, addr, ctrl_port, secret):
     with locked():
         install_engine()
     with tempfile.TemporaryDirectory() as tmp:
@@ -1315,8 +1373,16 @@ def tester():
                 print("One-time code:", tone("-".join(code[i:i+4] for i in range(0,len(code),4)), "accent"))
                 print(f"Allow inbound TCP {ctrl_port} and TCP/UDP {carrier_port} from the outside server.")
                 print("Keep this screen open. Enter the code on the outside server within 3 minutes.",flush=True)
+                if sys.stdin.isatty():
+                    print("  0  Back", flush=True)
                 end = time.monotonic()+180
                 while time.monotonic()<end:
+                    if sys.stdin.isatty():
+                        ready, _, _ = select.select([listener, sys.stdin], [], [], max(0, end-time.monotonic()))
+                        if sys.stdin in ready and number(sys.stdin.readline()) == "0":
+                            raise Back
+                        if listener not in ready:
+                            continue
                     listener.settimeout(max(.1,end-time.monotonic()))
                     raw,_ = listener.accept()
                     with raw:
@@ -1338,13 +1404,6 @@ def tester():
                             return
                 raise ValueError("Pairing expired.")
         else:
-            addr = field("Tester / Iran address","Iran IPv4 address: ",lambda v:str(ipaddress.IPv4Address(v)))
-            def decode(value):
-                compact = value.replace("-","").strip().upper()
-                check(re.fullmatch("[A-Z2-7]{16}",compact),"Enter the 16-character pairing code.")
-                raw = base64.b32decode(compact)
-                return port(int.from_bytes(raw[:2],"big")),raw[2:]
-            ctrl_port,secret = field("Tester / Pair","Code from Iran: ",decode)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             # Authenticate this ephemeral certificate with the pairing secret below.
             ctx.check_hostname = False
@@ -1399,45 +1458,63 @@ def menu():
                 pause()
                 continue
             if option=="2":
-                page("Manage tunnels")
-                name = choose(allow_back=True)
-                if name is None:
-                    continue
-                edit_tunnel(name)
-                pause()
+                while True:
+                    page("Manage tunnels")
+                    name = choose()
+                    while (ROOT/name/"instance.json").exists():
+                        try:
+                            edit_tunnel(name)
+                            pause()
+                        except EditBack:
+                            break
+                        except Back:
+                            continue
                 continue
             if option=="11":
                 spec,key,cert=unpack(field("Import legacy code", "Paste private pairing code (hidden): ", hidden=True).strip())
                 page("Confirm legacy tunnel")
                 print("Destination:",spec["host"],spec["port"],"via",spec["carrier"])
                 print("Mappings (protocol, Iran port, local service port):",spec["rules"])
-                if input("Create this instance? [y/N]: ").lower()=="y":
+                if back_input("Create this instance? [y/N]: ").lower()=="y":
                     create(spec,"outside",key,cert)
                     pause()
                 continue
             check(option in ("3","4","5","6","7","8","9"),"Choose a menu number.")
-            page("Select tunnel")
-            name=choose()
-            metadata = json.loads((ROOT/name/"instance.json").read_text())
-            local_label = metadata.get("label",name)
-            page(local_label)
-            svc=unit_name(name)
-            if option=="3":
-                tcp_details(metadata)
-                file = ROOT/name
-                cert = file/("server.pem" if (file/"server.pem").exists() else "ca.pem")
-                run("openssl","x509","-noout","-enddate","-in",cert)
-                run("systemctl","show",svc,"-p","ActiveState","-p","SubState","-p","NRestarts","-p","MemoryCurrent","-p","TasksCurrent","-p","LimitNOFILE")
-            elif option=="4":
-                subprocess.run(["journalctl","-u",svc,"--no-pager","-n","50"])
-            elif option=="8":
-                print((ROOT/name/"pairing").read_text() if (ROOT/name/"pairing").exists() else "Pairing codes are stored on the Iran endpoint.")
-            elif option=="9":
-                remove_tunnel(name,local_label)
-            else:
-                with locked():
-                    cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
-                    run("systemctl",*cmd,svc)
+            while True:
+                page("Select tunnel")
+                try:
+                    name = choose()
+                except Back:
+                    if option == "3" and server_dashboard():
+                        continue
+                    break
+                try:
+                    metadata = json.loads((ROOT/name/"instance.json").read_text())
+                    local_label = metadata.get("label",name)
+                    page(local_label)
+                    svc=unit_name(name)
+                    if option=="3":
+                        tcp_details(metadata)
+                        file = ROOT/name
+                        cert = file/("server.pem" if (file/"server.pem").exists() else "ca.pem")
+                        run("openssl","x509","-noout","-enddate","-in",cert)
+                        run("systemctl","show",svc,"-p","ActiveState","-p","SubState","-p","NRestarts","-p","MemoryCurrent","-p","TasksCurrent","-p","LimitNOFILE")
+                    elif option=="4":
+                        subprocess.run(["journalctl","-u",svc,"--no-pager","-n","50"])
+                    elif option=="8":
+                        print((ROOT/name/"pairing").read_text() if (ROOT/name/"pairing").exists() else "Pairing codes are stored on the Iran endpoint.")
+                    elif option=="9":
+                        remove_tunnel(name,local_label)
+                    else:
+                        with locked():
+                            cmd={"5":["restart"],"6":["disable","--now"],"7":["enable","--now"]}[option]
+                            run("systemctl",*cmd,svc)
+                    pause()
+                except Back:
+                    continue
+            continue
+        except Back:
+            continue
         except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError) as err:
             print(tone(f"Error: {err}", "error"))
         pause()
