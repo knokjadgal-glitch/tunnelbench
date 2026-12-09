@@ -26,7 +26,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 VERSION = "0.71.1"
 DIGESTS = {
     "amd64": "1d9875210972a5d1a62b2dc4c48df45ab0af05d3ca1b5e494a014428259df803",
@@ -112,7 +112,7 @@ def config(spec, role, token):
     common = LOG + f'auth.method = "token"\nauth.token = {json.dumps(token)}\nauth.additionalScopes = ["HeartBeats","NewWorkConns"]\ntransport.tcpMux = true\n'
     c = spec["carrier"]
     if c == "tcp":
-        pool = min(32, 2 * pool)
+        pool = min(4, pool)
         common = common.replace("transport.tcpMux = true", "transport.tcpMux = false")
     if role == "iran":
         ports = sorted({r for _,r,_ in spec["rules"]})
@@ -233,7 +233,7 @@ def forwards(value):
 
 
 def transport(value):
-    value = value.lower() or "wss"
+    value = value.lower() or "tcp"
     check(value in PROTOCOLS, "Choose one of the listed transports.")
     return value
 
@@ -265,7 +265,7 @@ def create_wizard():
     maps = field(title + " / Forward ports", "Forward ports: ", forwards,
                  "Example: 443,8080 or tcp:443:8443,both:8080:8080")
     addr = field(title + " / Address", "Public Iran IP or hostname: ", host)
-    carrier = field(title + " / Transport", "Transport [wss]: ", transport, ", ".join(PROTOCOLS))
+    carrier = field(title + " / Transport", "Transport [tcp]: ", transport, ", ".join(PROTOCOLS))
     salt = secrets.token_bytes(16)
     page(title + " / Setup")
     spec = dict(name=name, host=addr, carrier=carrier, port=ctrl, rules=maps)
@@ -378,6 +378,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 DynamicUser=yes
+IPAccounting=yes
 {lines}WorkingDirectory={credential_dir}
 ExecStart={command}
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
@@ -447,6 +448,31 @@ def locked():
         yield
 
 
+def tune_network():
+    """Apply the kernel's BBR implementation to new TCP sockets on this host."""
+    try:
+        base = Path("/proc/sys/net/ipv4")
+        current = base/"tcp_congestion_control"
+        available = base/"tcp_available_congestion_control"
+        if "bbr" not in available.read_text().split() and shutil.which("modprobe"):
+            subprocess.run(["modprobe","tcp_bbr"],capture_output=True,timeout=5)
+        if "bbr" not in available.read_text().split():
+            print(f"BBR unavailable on this kernel. Current TCP algorithm: {current.read_text().strip()}.")
+            return
+        if current.read_text().strip() != "bbr":
+            current.write_text("bbr\n")
+        if current.read_text().strip() != "bbr":
+            print("Kernel did not activate BBR.")
+            return
+        path = Path("/etc/sysctl.d/99-tj-tunnel-bbr.conf")
+        data = b"# TJ Tunnel host TCP default\nnet.ipv4.tcp_congestion_control = bbr\n"
+        if not path.exists() or path.read_bytes() != data:
+            atomic_write(path,data,0o644)
+        print("Host TCP default: BBR (persisted for boot).")
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        print(f"Network tuning incomplete: {exc}")
+
+
 def create(spec, role, token, cert=None, salt=None, display=""):
     spec = connection(spec)
     dest = ROOT/spec["name"]
@@ -484,6 +510,7 @@ def create(spec, role, token, cert=None, salt=None, display=""):
                     f.write(unit(spec,role))
                 verify_service(target)
                 run("systemctl","daemon-reload")
+                tune_network()
                 result = subprocess.run(["systemctl","enable","--now",service])
                 if result.returncode:
                     subprocess.run(["systemctl","status","--no-pager","--full",service])
@@ -732,7 +759,7 @@ def sync_runtime():
             if role == "iran":
                 after = after.replace(b"transport.maxPoolCount = 16\n",b"transport.maxPoolCount = 32\n",1)
             else:
-                size = min(32, 2 * resources()[0])
+                size = min(4, resources()[0])
                 after = re.sub(rb"(?m)^transport\.poolCount = \d+$",
                                f"transport.poolCount = {size}".encode(),after,count=1)
             if before != after:
@@ -766,6 +793,7 @@ def sync_runtime():
             for svc in sorted(services):
                 verify_service(UNITS/svc)
             run("systemctl","daemon-reload")
+        tune_network()
         for svc in active:
             run("systemctl","restart",svc)
     except BaseException:
@@ -867,7 +895,7 @@ def server_sample():
     names = instances()
     if names:
         units = {unit_name(n):n for n in names}
-        props = "Id,ActiveState,SubState,CPUUsageNSec,MemoryCurrent,TasksCurrent,NRestarts,InvocationID"
+        props = "Id,ActiveState,SubState,CPUUsageNSec,MemoryCurrent,TasksCurrent,NRestarts,InvocationID,IPIngressBytes,IPEgressBytes,UnitFileState"
         try:
             output = subprocess.run(["systemctl","show",*units,"--property="+props],
                                     text=True,capture_output=True,timeout=4).stdout
@@ -968,6 +996,12 @@ def server_dashboard():
                 cpu = f"{(int(ns)-int(prior))/1e7/elapsed:.1f}%"
             ram = status.get("MemoryCurrent","")
             print(f"{label}   {status.get('ActiveState','unknown')}/{status.get('SubState','unknown')}   CPU {cpu}   RAM {byte_size(int(ram) if ram.isdigit() else None)}   Tasks {status.get('TasksCurrent','n/a')}   Restarts {status.get('NRestarts','n/a')}")
+            def accounted_bytes(prop):
+                value = status.get(prop,"")
+                if not value.isdigit() or int(value) >= 2**64-1:
+                    return "n/a"
+                return f"{int(value):,} B"
+            print(f"  Service IP since start: RX {accounted_bytes('IPIngressBytes')}   TX {accounted_bytes('IPEgressBytes')}   Boot: {status.get('UnitFileState','n/a')}")
         if not sys.stdin.isatty():
             return
         print("\nLive view   Enter: main menu   d + Enter: tunnel details",flush=True)
