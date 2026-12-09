@@ -30,7 +30,7 @@ import threading
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -1376,6 +1376,8 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
         send_frame(ctrl,{"transports":PROTOCOLS,"snapshots":True,"diagnostics":True,"port":carrier_port,"cert":(folder/"server.pem").read_text()})
         print(tone("Measuring the direct connection...", "accent"), flush=True)
         results["direct"] = probe_measure(ctrl,block)
+        # Allow extra registration time on high-latency paths. RTT is in ms.
+        registration_seconds = min(24, max(12, round(10 + 12 * results["direct"]["rtt"] / 1000)))
     else:
         info = read_frame(ctrl)
         carrier_port = port(info["port"])
@@ -1403,8 +1405,10 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
             with test_engine(folder,spec,"iran" if iran else "outside",key) as proc:
                 if iran:
                     ready = listener_ready(proc, carrier_port)
+                    if ready and "inner" in spec:
+                        ready = listener_ready(proc, spec["inner"])
                     send_frame(ctrl, public)
-                    deadline = time.monotonic()+24
+                    deadline = time.monotonic() + registration_seconds
                     try:
                         check(ready, "Iran engine did not open its test port.")
                         while True:
@@ -1413,7 +1417,7 @@ def run_test_rounds(ctrl, folder, iran, addr, carrier_port, key, block, results)
                                 data = socket.create_connection(("127.0.0.1",public),timeout=1)
                                 break
                             except OSError:
-                                check(time.monotonic()<deadline,"Forward port did not open within 24 seconds.")
+                                check(time.monotonic() < deadline, f"Forward port did not open within {registration_seconds} seconds.")
                                 time.sleep(.15)
                         with data:
                             results[carrier] = probe_measure(TimedProbe(data),block)
