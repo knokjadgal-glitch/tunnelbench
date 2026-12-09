@@ -18,6 +18,8 @@ import select
 import shlex
 import secrets
 import shutil
+import signal
+import statistics
 import socket
 import ssl
 import subprocess
@@ -27,7 +29,7 @@ import time
 import tempfile
 import urllib.request
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 VERSION = "0.72.0"
 DIGESTS = {
     "amd64": "daf719b32ca2778770bb92955e231a07414d754378b9af328aa2642862479804",
@@ -1070,6 +1072,276 @@ def install_shortcut():
     return ""
 
 
+TEST_BYTES = 512 * 1024
+TEST_ROUNDS = 3
+
+
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size-len(data))
+        if not chunk:
+            raise ConnectionError("Peer disconnected.")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def send_frame(sock, value):
+    body = json.dumps(value, separators=(",",":")).encode()
+    sock.sendall(len(body).to_bytes(4,"big") + body)
+
+
+def read_frame(sock):
+    size = int.from_bytes(read_exact(sock,4),"big")
+    check(0 < size <= 16384, "Invalid tester message.")
+    return json.loads(read_exact(sock,size))
+
+
+def test_listener(address):
+    sock = socket.socket()
+    try:
+        sock.bind((address,0))
+        sock.listen(5)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def probe_responder(sock, block):
+    for _ in range(7):
+        sock.sendall(read_exact(sock,16))
+    for _ in range(TEST_ROUNDS):
+        check(read_exact(sock,len(block)) == block, "Download integrity check failed.")
+        sock.sendall(b"Y")
+        check(read_exact(sock,1) == b"R", "Invalid upload request.")
+        sock.sendall(block)
+
+
+def probe_measure(sock, block):
+    pings,down,up = [],[],[]
+    for _ in range(7):
+        nonce = secrets.token_bytes(16)
+        start = time.monotonic()
+        sock.sendall(nonce)
+        check(read_exact(sock,16) == nonce, "Echo mismatch.")
+        pings.append(1000*(time.monotonic()-start))
+    for _ in range(TEST_ROUNDS):
+        start = time.monotonic()
+        sock.sendall(block)
+        check(read_exact(sock,1) == b"Y", "Peer verification failed.")
+        up.append(len(block)*8/1e6/(time.monotonic()-start))
+        start = time.monotonic()
+        sock.sendall(b"R")
+        check(read_exact(sock,len(block)) == block, "Download integrity check failed.")
+        down.append(len(block)*8/1e6/(time.monotonic()-start))
+    return dict(rtt=statistics.median(pings), down=statistics.median(down),
+                up=statistics.median(up), spread=max(pings)-min(pings))
+
+
+def tester_results(results):
+    page("Tester / Results")
+    print("Mbit/s   DOWN: outside to Iran   UP: Iran to outside")
+    print("Median of 3 x 512 KiB per direction. RTT: median of 7 application echoes.")
+    def detail(row):
+        return (f"DOWN {row['down']:.2f}   UP {row['up']:.2f}   "
+                f"RTT {row['rtt']:.1f} ms   RTT range {row['spread']:.1f} ms")
+    print("\nDIRECT TCP + TLS   " + detail(results["direct"]))
+    ranked = [(k,results[k]) for k in PROTOCOLS if "down" in results[k]]
+    ranked.sort(key=lambda item:(-min(item[1]["down"],item[1]["up"]),item[1]["rtt"]))
+    print("\nTRANSPORTS   Ranked by slower direction, then lowest RTT")
+    for pos,(carrier,row) in enumerate(ranked,1):
+        peak = min(ranked[0][1]["down"],ranked[0][1]["up"])
+        meter(f"{pos}. {carrier}",100*min(row["up"],row["down"])/peak,detail(row),traffic=True)
+    for carrier in PROTOCOLS:
+        if carrier not in dict(ranked):
+            print(f"  {carrier:<10} FAILED   {results[carrier]['error']}")
+
+
+@contextlib.contextmanager
+def test_engine(folder,spec,role,key):
+    path = folder/"probe.toml"
+    content = config(spec,role,key.hex())
+    if role == "iran":
+        # Only the carrier listens publicly. The forwarded benchmark port is private.
+        content = content.replace('proxyBindAddr = "0.0.0.0"\n','')
+        content = 'proxyBindAddr = "127.0.0.1"\n' + content
+    path.write_text(content)
+    binary = BIN/("frps" if role == "iran" else "frpc")
+    cmd = [binary,"-c",path]
+    if role == "iran" and spec["carrier"] == "wss":
+        cmd = [sys.executable,Path(__file__).resolve(),"--wss",binary,path,str(spec["port"]),str(spec["inner"])]
+    env = {k:v for k,v in os.environ.items() if k.lower() not in ("http_proxy","https_proxy","all_proxy")}
+    proc = subprocess.Popen(cmd,cwd=folder,env=env,start_new_session=True,
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        yield proc
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid,signal.SIGTERM)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid,signal.SIGKILL)
+            proc.wait()
+
+
+def test_session(ctrl,folder,key,iran,addr,carrier_port=None):
+    ctrl.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+    block = hashlib.shake_256(b"TJ tester data"+key).digest(TEST_BYTES)
+    if iran:
+        send_frame(ctrl,{"port":carrier_port,"cert":(folder/"server.pem").read_text()})
+        print("Measuring direct path...",flush=True)
+        results = {"direct":probe_measure(ctrl,block)}
+    else:
+        info = read_frame(ctrl)
+        carrier_port = port(info["port"])
+        (folder/"ca.pem").write_text(info["cert"])
+        print("Measuring direct path...",flush=True)
+        probe_responder(ctrl,block)
+    for i,carrier in enumerate(PROTOCOLS,1):
+        print(f"[{i}/{len(PROTOCOLS)}] Testing {carrier} ...",flush=True)
+        with test_listener("127.0.0.1") as local:
+            local_port = local.getsockname()[1]
+            if iran:
+                local.close()
+                send_frame(ctrl,local_port)
+                public = local_port
+            else:
+                public = port(read_frame(ctrl))
+            spec = dict(name="tj-test",host=addr,carrier=carrier,port=carrier_port,
+                        rules=[["tcp",public,local_port]])
+            if iran and carrier == "wss":
+                with test_listener("127.0.0.1") as inner:
+                    spec["inner"] = inner.getsockname()[1]
+            with test_engine(folder,spec,"iran" if iran else "outside",key) as proc:
+                if iran:
+                    deadline = time.monotonic()+14
+                    try:
+                        while True:
+                            check(proc.poll() is None,"Test listener failed to start.")
+                            try:
+                                data = socket.create_connection(("127.0.0.1",public),timeout=1)
+                                break
+                            except OSError:
+                                check(time.monotonic()<deadline,"No forwarded connection within 14 seconds.")
+                                time.sleep(.15)
+                        with data:
+                            data.settimeout(8)
+                            results[carrier] = probe_measure(data,block)
+                    except (OSError,ValueError) as exc:
+                        results[carrier] = {"error":str(exc)}
+                    send_frame(ctrl,"done")
+                else:
+                    ready,_,_ = select.select([ctrl,local],[],[],25)
+                    if local in ready:
+                        data,_ = local.accept()
+                        with data:
+                            data.settimeout(8)
+                            try:
+                                probe_responder(data,block)
+                            except (OSError,ValueError):
+                                pass
+                    check(read_frame(ctrl)=="done","Test session lost sync.")
+            if iran:
+                check(read_frame(ctrl)=="closed","Peer cleanup failed.")
+            else:
+                send_frame(ctrl,"closed")
+    if iran:
+        send_frame(ctrl,results)
+    else:
+        results = read_frame(ctrl)
+    tester_results(results)
+
+
+def route_hops(addr):
+    print("\nROUTE HOPS   Outside to Iran (up to 12 hops)")
+    if not shutil.which("traceroute"):
+        print("Hop details unavailable (traceroute is not installed).")
+        return
+    try:
+        result = subprocess.run(["traceroute","-n","-m","12","-q","1","-w","1",addr],
+                                capture_output=True,text=True,timeout=16)
+        print(result.stdout.strip() or "No hop replies.")
+    except (OSError,subprocess.TimeoutExpired):
+        print("Hop trace unavailable or timed out.")
+
+
+def tester():
+    role = field("Tester / This server","Select [1/2]: ",select_role,"[1] Iran\n[2] Outside Iran")
+    with locked():
+        install_engine()
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        if role == "1":
+            cert = certificate(folder)
+            der = ssl.PEM_cert_to_DER_cert(cert)
+            secret = secrets.token_bytes(8)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(folder/"server.pem",folder/"server.key")
+            with test_listener("0.0.0.0") as listener:
+                ctrl_port = listener.getsockname()[1]
+                for _ in range(32):
+                    with test_listener("0.0.0.0") as candidate, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                        carrier_port = candidate.getsockname()[1]
+                        try:
+                            udp.bind(("",carrier_port))
+                            break
+                        except OSError:
+                            continue
+                else:
+                    raise ValueError("No available TCP/UDP test port.")
+                code = base64.b32encode(ctrl_port.to_bytes(2,"big")+secret).decode()
+                page("Tester / Pair outside server")
+                print("One-time code: " + "-".join(code[i:i+4] for i in range(0,len(code),4)))
+                print(f"Allow inbound TCP {ctrl_port} and TCP/UDP {carrier_port} from the outside server.")
+                print("Waiting for 3 minutes. Leave this screen open.",flush=True)
+                end = time.monotonic()+180
+                while time.monotonic()<end:
+                    listener.settimeout(max(.1,end-time.monotonic()))
+                    raw,_ = listener.accept()
+                    with raw:
+                        raw.settimeout(4)
+                        try:
+                            ctrl = ctx.wrap_socket(raw,server_side=True)
+                        except OSError:
+                            continue
+                        with ctrl:
+                            nonce = secrets.token_bytes(16)
+                            try:
+                                ctrl.sendall(nonce+hmac.digest(secret,b"server"+der+nonce,"sha256"))
+                                if not hmac.compare_digest(read_exact(ctrl,32),hmac.digest(secret,b"client"+der+nonce,"sha256")):
+                                    continue
+                            except OSError:
+                                continue
+                            ctrl.settimeout(40)
+                            test_session(ctrl,folder,hmac.digest(secret,nonce,"sha256"),True,"127.0.0.1",carrier_port)
+                            return
+                raise ValueError("Pairing expired.")
+        else:
+            addr = field("Tester / Iran address","Iran IPv4 address: ",lambda v:str(ipaddress.IPv4Address(v)))
+            def decode(value):
+                compact = value.replace("-","").strip().upper()
+                check(re.fullmatch("[A-Z2-7]{16}",compact),"Enter the 16-character pairing code.")
+                raw = base64.b32decode(compact)
+                return port(int.from_bytes(raw[:2],"big")),raw[2:]
+            ctrl_port,secret = field("Tester / Pair","Code from Iran: ",decode)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            # Authenticate this ephemeral certificate with the pairing secret below.
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((addr,ctrl_port),timeout=8) as raw,ctx.wrap_socket(raw,server_hostname=addr) as ctrl:
+                der = ctrl.getpeercert(binary_form=True)
+                nonce = read_exact(ctrl,16)
+                check(hmac.compare_digest(read_exact(ctrl,32),hmac.digest(secret,b"server"+der+nonce,"sha256")),
+                      "Incorrect code or unexpected Iran endpoint.")
+                ctrl.sendall(hmac.digest(secret,b"client"+der+nonce,"sha256"))
+                ctrl.settimeout(40)
+                test_session(ctrl,folder,hmac.digest(secret,nonce,"sha256"),False,addr)
+            route_hops(addr)
+
+
 def menu():
     check(os.geteuid()==0,"Run this manager with sudo.")
     check(shutil.which("systemctl") and Path("/run/systemd/system").is_dir(),"Requires Linux with systemd.")
@@ -1079,12 +1351,19 @@ def menu():
         page("Main menu")
         if shortcut_notice:
             print(shortcut_notice)
-        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Live server status\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n  0  Exit")
+        print("  1  Create tunnel\n  2  Manage tunnels\n  3  Live server status\n  4  Logs\n  5  Restart\n  6  Stop and disable\n  7  Start and enable\n  8  Show pairing code\n  9  Remove instance\n 10  Update TJ Tunnel\n 11  Import legacy TJ1 pairing code\n 12  Tester\n  0  Exit")
         option=number(input("Select: "))
         try:
             if option=="0":
                 return
             if option=="3" and not server_dashboard():
+                continue
+            if option=="12":
+                try:
+                    tester()
+                except KeyboardInterrupt:
+                    print("\nTest cancelled.")
+                pause()
                 continue
             if option=="10":
                 update_manager()
